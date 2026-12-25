@@ -15,8 +15,17 @@ const states = {
 };
 
 contextBridge.exposeInMainWorld("cheatykitty", {
-  getSettings: async () => ({ codexPath: "", timeoutSeconds: 90, captureMode: "display", model: "gpt-5.6-luna", reasoningEffort: "medium", fastMode: false, autoIntervalSeconds: 7, overlayOpacity: .82, interactionMode: "auto", manualShortcut: "CommandOrControl+Shift+Space", resultLayout: "question-answer" }),
+  providers: async () => [
+    { id: "go", name: "OpenCode Go", kind: "go", baseUrl: "https://opencode.ai/inference/go", auth: "bearer", images: "auto" },
+    { id: "local", name: "Local server", kind: "openai", baseUrl: "http://127.0.0.1:8000/v1", auth: "none", images: "auto" }
+  ],
+  providerModels: async id => (id === "go" ? ["demo-chat", "demo-vision"] : ["demo-chat", "demo-text"]).map(model => ({
+    model, displayName: model, inputModalities: id === "go" ? ["text", "image"] : ["text"]
+  })),
+  getSettings: async () => ({ providerId: "codex", codexPath: "", timeoutSeconds: 90, captureMode: "display", model: "gpt-5.6-luna", reasoningEffort: "medium", fastMode: false, autoIntervalSeconds: 7, overlayOpacity: .82, interactionMode: "auto", manualShortcut: "CommandOrControl+Shift+Space", resultLayout: "question-answer" }),
   onOpacity: (callback) => callback(1),
+  getShortcutStatus: async () => "The manual shortcut is off in Auto mode.",
+  setAutoActive: () => {},
   listModels: async () => [{ model: "gpt-5.6-luna", displayName: "GPT-5.6 Luna", reasoningEfforts: [{ effort: "medium", description: "Balanced" }, { effort: "high", description: "Deeper reasoning" }], inputModalities: ["text", "image"], serviceTiers: [{ id: "priority", name: "Fast", description: "1.5x speed, increased usage" }] }],
   saveSettings: async (settings) => settings,
   previewOpacity: async () => {}, openSettings: () => {}, closeSettings: () => {}, quit: () => {}, setHitRegions: () => {}, clearHitRegions: () => {},
@@ -29,5 +38,5 @@ contextBridge.exposeInMainWorld("cheatykitty", {
   inspectCodex: async () => ({ resolvedPath: "Auto-detected Codex CLI", source: "Local discovery", status: "ready", version: "Version verified", authStatus: "authenticated", modelStatus: "Not tested", connectionStatus: "Executable ready", message: "Local Codex CLI is ready." }),
   testCodex: async () => ({ connectionStatus: "connected", modelStatus: "Default — 5.6 Luna · Medium", message: "Default — 5.6 Luna · Medium validated successfully." }),
   resizeMain: async () => {}, cancel: () => {},
-  onState: (callback) => callback(states[preview] || states.ready)
+  onState: (callback) => callback({ provider: "Codex CLI", inputMode: preview.startsWith("answer-only") ? "OCR text" : "Image possible", ...(states[preview] || states.ready) })
 });

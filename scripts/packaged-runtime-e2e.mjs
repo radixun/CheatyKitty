@@ -1,10 +1,12 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { checkPackagedParser } from "./check-packaged-parser.mjs";
+import { captureProofEnvironment, displayIdArgument, runCaptureTool, startChild, stopChild, verifyProofEvents } from "./test-session.mjs";
 
 const run = promisify(execFile);
 const model = process.argv[2] || "gpt-5.6-luna";
@@ -26,6 +28,9 @@ const supported = new Set(["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.3-codex-spark"]
 if (!supported.has(model)) throw new Error(`Unsupported E2E model: ${model}`);
 const expected = scenarios[variant];
 const shortcutKey = model === "gpt-5.6-luna" ? "6" : model === "gpt-5.6-sol" ? "7" : variant === "numeric" ? "9" : "8";
+const { resolveCodexPath } = await import(pathToFileURL(path.resolve("dist/codex.js")).href);
+const codexExecutable = process.env.CHEATYKITTY_CODEX_E2E_PATH || await resolveCodexPath("");
+const testEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("CHEATYKITTY_") && name !== "ELECTRON_RUN_AS_NODE"));
 const directory = await mkdtemp(path.join(tmpdir(), "cheatykitty-packaged-runtime-"));
 const ready = path.join(directory, "background-ready.json");
 const proof = path.join(directory, "runtime-proof.jsonl");
@@ -39,8 +44,6 @@ const proofOcr = path.join(directory, "degraded-ocr");
 const extractedAsar = path.join(directory, "app-asar");
 const appAsarPath = path.resolve("release/mac-arm64/CheatyKitty.app/Contents/Resources/app.asar");
 const degradedOcrText = "Partial OCR question without usable option labels";
-const { resolveCodexPath } = await import(pathToFileURL(path.resolve("dist/codex.js")).href);
-const codexExecutable = process.env.CHEATYKITTY_CODEX_E2E_PATH || await resolveCodexPath("");
 let background;
 let application;
 
@@ -62,32 +65,21 @@ try {
   const packagedParserSha256 = createHash("sha256").update(packagedParserBytes).digest("hex");
   const workspaceParserSha256 = createHash("sha256").update(workspaceParserBytes).digest("hex");
   if (packagedParserSha256 !== workspaceParserSha256) throw new Error(`Packaged parser parity failed: ${packagedParserSha256} != ${workspaceParserSha256}`);
-  const { parseOcrPayload, reconcileAnswer, formatAnswer } = await import(`${pathToFileURL(packagedParserPath).href}?sha=${packagedParserSha256}`);
-  const line = (text, x, y, height = .026) => ({ text, confidence: .98, x, y, width: .62, height });
-  const unlabeledNoise = parseOcrPayload(JSON.stringify({ lines: [
-    line("00:47 remaining", .82, .92, .02), line("Build 2026.07", .04, .10, .018), line("Snapshot isolation question", .25, .78, .035),
-    line("Dirty reads", .25, .66), line("Write skew", .25, .59), line("Repeatable reads", .25, .52), line("Phantom cleanup", .25, .45),
-    line("1. Navigation", .03, .84, .018), line("2. Progress", .82, .30, .018), line("3. Footer", .05, .05, .018)
-  ] }));
-  if (unlabeledNoise.options.length !== 0 || unlabeledNoise.orderedOptions?.length !== 4 || unlabeledNoise.orderedOptions[1]?.text !== "Write skew") throw new Error("Packaged parser failed clock/build/scattered-noise snapshot isolation");
-  const scattered = parseOcrPayload(JSON.stringify({ lines: [line("Coherent question tail", .25, .8), line("1. Nav", .02, .7), line("2. Status", .8, .4), line("3. Footer", .12, .1)] }));
-  if (scattered.options.length || scattered.orderedOptions?.length) throw new Error("Packaged parser treated unrelated sequential UI noise as choices");
-  for (const visible of [["A. one", "B. two", "C. three"], ["1. one", "2. two", "3. three"]]) {
-    const parsed = parseOcrPayload(JSON.stringify({ lines: [line("Visible labels question", .2, .9), ...visible.map((text, index) => line(text, .2, .75 - index * .08))] }));
-    if (parsed.options.length !== 3 || parsed.questionText !== "Visible labels question" || parsed.questionText.includes("three")) throw new Error("Packaged parser lost coherent visible labels or retained the choice tail in the query");
-  }
-  const authorityContext = parseOcrPayload(JSON.stringify({ lines: [line("Authority question", .24, .82, .035), line("First", .25, .66), line("Second", .25, .59), line("Exact chosen wording", .25, .52), line("Fourth", .25, .45)] }));
-  const contradictoryCompletion = { questionText: "Q", label: "2", text: "Exact chosen wording", confidence: .9, raw: "{}" };
-  if (formatAnswer(reconcileAnswer(contradictoryCompletion, authorityContext, { authority: "vision-image" })) !== "2 — Exact chosen wording") throw new Error("Packaged parser allowed OCR to rewrite a vision numeric ordinal");
-  if (formatAnswer(reconcileAnswer(contradictoryCompletion, authorityContext, { authority: "ocr-text" })) !== "3 — Exact chosen wording") throw new Error("Packaged parser lost Spark OCR-authoritative canonicalization");
+  const parser = await import(`${pathToFileURL(packagedParserPath).href}?sha=${packagedParserSha256}`);
+  checkPackagedParser(parser);
+  const { parseOcrPayload } = parser;
   await writeFile(path.join(userData, "settings.json"), JSON.stringify({ codexPath: "", timeoutSeconds: 180, captureMode: "display", model, reasoningEffort: "medium", autoIntervalSeconds: 5, overlayOpacity: 1, interactionMode: "manual", manualShortcut: `CommandOrControl+Alt+Shift+${shortcutKey}`, resultLayout: "answer-only" }, null, 2));
-  background = spawn(electron, ["scripts/runtime-e2e-background.cjs", variant], { env: { ...process.env, CHEATYKITTY_RUNTIME_BACKGROUND_READY: ready }, stdio: ["ignore", "pipe", "pipe"] });
-  await waitFor(() => readFile(ready, "utf8"), 15_000, "the real LMS background");
-  const captured = await run(sck, ["0", "0"], { encoding: "buffer", maxBuffer: 200 * 1024 * 1024 });
-  await writeFile(realCapture, captured.stdout);
-  const captureSha256 = createHash("sha256").update(captured.stdout).digest("hex");
-  const ocrResult = await run(ocr, [realCapture], { encoding: "utf8" });
-  const ocrPayload = JSON.parse(ocrResult.stdout);
+  background = await startChild(electron, ["scripts/runtime-e2e-background.cjs", variant, `--user-data-dir=${path.join(directory, "background")}`], { ...testEnv, CHEATYKITTY_RUNTIME_BACKGROUND_READY: ready });
+  const fixture = await waitFor(async () => JSON.parse(await readFile(ready, "utf8")), 15_000, "the synthetic background");
+  if (fixture.pid !== background.pid || fixture.variant !== variant) throw new Error("The background does not match the test.");
+  const captured = await runCaptureTool(sck, [displayIdArgument(fixture.displayId), "0"], { encoding: "buffer", maxBuffer: 200 * 1024 * 1024 });
+  await writeFile(realCapture, captured.stdout, { mode: 0o600 });
+  const expectedCapture = captureProofEnvironment(fixture.displayId, captured.stdout);
+  const captureSha256 = expectedCapture.CHEATYKITTY_EXPECTED_CAPTURE_SHA256;
+  const ocrResult = await runCaptureTool(ocr, [realCapture], { encoding: "utf8", timeout: 60_000 });
+  let ocrPayload;
+  try { ocrPayload = JSON.parse(ocrResult.stdout); }
+  catch { throw new Error("The OCR result is invalid."); }
   const extractedText = ocrPayload.lines.map((line) => line.text).join("\n");
   if (!extractedText.includes(expected.question)) {
     throw new Error(`Packaged OCR missed the expected query; capture=${captureSha256}, ocr=${createHash("sha256").update(extractedText).digest("hex")}`);
@@ -102,24 +94,27 @@ try {
     await writeFile(proofOcr, `#!/bin/sh\nprintf '%s' '${JSON.stringify({ lines: [{ text: degradedOcrText, confidence: 0.2 }] })}'\n`);
     await chmod(proofOcr, 0o700);
   }
-  let stderr = "";
-  application = spawn(appExecutable, [`--user-data-dir=${userData}`], { env: { ...process.env, CODEX_PATH: codexExecutable, CHEATYKITTY_HOTKEY_PROOF_FILE: proof, CHEATYKITTY_HOTKEY_PROOF_TRIGGER: "1", ...(degradedOcr ? { CHEATYKITTY_OCR_PROOF_HELPER: proofOcr } : {}) }, stdio: ["ignore", "pipe", "pipe"] });
-  application.stderr.on("data", (chunk) => { stderr += String(chunk); });
+  application = await startChild(appExecutable, [`--user-data-dir=${userData}`], {
+    ...testEnv, ...expectedCapture, CODEX_PATH: codexExecutable, CHEATYKITTY_HOTKEY_PROOF_FILE: proof,
+    CHEATYKITTY_HOTKEY_PROOF_TRIGGER: "1", ...(degradedOcr ? { CHEATYKITTY_OCR_PROOF_HELPER: proofOcr } : {})
+  });
   const events = await waitFor(async () => {
     const parsed = (await readFile(proof, "utf8")).trim().split("\n").filter(Boolean).map(JSON.parse);
     return parsed.some((event) => event.event === "run-complete") ? parsed : null;
   }, 210_000, "the packaged production capture/Codex result");
-  const invocation = events.find((event) => event.event === "codex-invocation");
+  const invocations = events.filter((event) => event.event === "codex-invocation");
   const completion = events.find((event) => event.event === "run-complete");
-  if (!invocation || completion?.outcome !== "answer") throw new Error(`Packaged runtime failed: ${JSON.stringify({ events, stderr })}`);
-  if (invocation.model !== model || invocation.reasoningEffort !== "medium") throw new Error(`Wrong model argv telemetry: ${JSON.stringify(invocation)}`);
+  if (completion?.outcome !== "answer") throw new Error("The packaged application did not return an answer.");
+  verifyProofEvents(invocations, expectedCapture);
+  if (invocations.some((item) => item.runId !== completion.runId || item.model !== model || item.reasoningEffort !== "medium")) throw new Error("The run, model, or reasoning effort changed.");
+  const invocation = invocations.at(-1);
   const expectedResultSha256 = createHash("sha256").update(expected.text).digest("hex");
-  if (completion.label !== expected.label || completion.resultSha256 !== expectedResultSha256 || completion.resultCharacters !== expected.text.length) throw new Error(`Wrong formatted result metadata: ${JSON.stringify({ selectedLabel: completion.label, resultSha256: completion.resultSha256, expectedResultSha256 })}`);
+  if (completion.label !== expected.label || completion.resultSha256 !== expectedResultSha256 || completion.resultCharacters !== expected.text.length) throw new Error("The result does not match the synthetic answer.");
   if (model === "gpt-5.3-codex-spark") {
-    if (invocation.imageAttached || invocation.hasImageFlag || invocation.input !== "local-ocr-text-only" || !invocation.ocrAvailable || invocation.ocrCharacters < 8) throw new Error(`Spark was not OCR text-only: ${JSON.stringify(invocation)}`);
+    if (invocations.some((item) => item.imageAttached || item.hasImageFlag || item.input !== "local-ocr-text-only" || !item.ocrAvailable || item.ocrCharacters < 8)) throw new Error("Spark must use OCR text only.");
   } else {
-    if (!invocation.imageAttached || !invocation.hasImageFlag || invocation.input !== "image+local-ocr") throw new Error(`Vision model lost image input: ${JSON.stringify(invocation)}`);
-    if (degradedOcr && (invocation.ocrCharacters !== degradedOcrText.length || invocation.ocrSha256 !== createHash("sha256").update(degradedOcrText).digest("hex"))) throw new Error(`Vision model did not use the intentionally degraded OCR context: ${JSON.stringify(invocation)}`);
+    if (invocations.some((item) => !item.imageAttached || !item.hasImageFlag || item.input !== "image+local-ocr")) throw new Error("The vision model did not receive the image.");
+    if (degradedOcr && (invocation.ocrCharacters !== degradedOcrText.length || invocation.ocrSha256 !== createHash("sha256").update(degradedOcrText).digest("hex"))) throw new Error("The vision model did not receive the degraded OCR test data.");
   }
   const evidenceDirectory = path.resolve("artifacts/runtime-e2e");
   await mkdir(evidenceDirectory, { recursive: true });
@@ -146,11 +141,6 @@ try {
   await writeFile(path.join(evidenceDirectory, `${model}-${variant}.json`), `${JSON.stringify(evidence, null, 2)}\n`);
   console.log(`Packaged real-capture E2E passed: ${model} ${variant}; selected=${completion.label}; resultSha256=${completion.resultSha256}; captureSha256=${captureSha256}; packagedParserSha256=${packagedParserSha256}`);
 } finally {
-  for (const child of [application, background]) {
-    if (child && child.exitCode === null) {
-      child.kill("SIGTERM");
-      await Promise.race([new Promise((resolve) => child.once("exit", resolve)), new Promise((resolve) => setTimeout(resolve, 1500))]);
-    }
-  }
+  await Promise.all([stopChild(application), stopChild(background)]);
   await rm(directory, { recursive: true, force: true });
 }

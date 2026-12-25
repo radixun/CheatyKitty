@@ -12,6 +12,19 @@ test("saved Q/A is not a live region; concise run status is isolated and atomic"
   assert.match(status, /aria-atomic="true"/);
 });
 
+test("the main controls describe the provider, model and input without a second live region", async () => {
+  const html = await readFile("src/renderer/index.html", "utf8");
+  for (const id of ["autoToggle", "settingsButton"]) {
+    const tag = html.match(new RegExp(`<button id="${id}"[^>]*>`))?.[0] ?? "";
+    assert.match(tag, /aria-describedby="providerReadout modelReadout inputReadout"/);
+  }
+  for (const id of ["providerReadout", "modelReadout", "inputReadout", "runNotice", "reviewHint"]) {
+    const tag = html.match(new RegExp(`<[^>]+ id="${id}"[^>]*>`))?.[0];
+    assert.ok(tag);
+    assert.doesNotMatch(tag, /aria-live|role="(?:alert|status)"/);
+  }
+});
+
 test("retained progress uses a non-obscuring foreground row without blur or dimming", async () => {
   const [renderer, css] = await Promise.all([readFile("src/renderer/renderer.js", "utf8"), readFile("src/renderer/styles.css", "utf8")]);
   assert.match(renderer, /retained-progress/);

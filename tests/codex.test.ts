@@ -1,9 +1,9 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { access, chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { assertCodexExecutionMetadata, buildCodexArgs, buildCodexRequest, buildValidationArgs, codexCandidateDetails, compactProcessDiagnostic, inspectCodex, preflightCodexPath, redactSensitiveDiagnostic, resolveCodex, resolveCodexPath, runCodex, testCodex, withTempWorkspace } from "../src/codex";
+import { type CodexInvocationProof, assertCodexExecutionMetadata, buildCodexArgs, buildCodexRequest, buildValidationArgs, codexCandidateDetails, compactProcessDiagnostic, inspectCodex, preflightCodexPath, redactSensitiveDiagnostic, resolveCodex, resolveCodexPath, runCodex, testCodex, withTempWorkspace } from "../src/codex";
 import type { QuestionContext } from "../src/question-options";
 
 function fakeCodexScript(body: string, metadata = 'echo "model: $selected_model" >&2\necho "reasoning effort: medium" >&2') {
@@ -20,8 +20,9 @@ ${metadata}
 ${body}`;
 }
 
-test("resolves an executable from CODEX_PATH before PATH", async () => {
+test("resolves an executable from CODEX_PATH before PATH", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "cheatykitty-resolve-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const executable = path.join(dir, "custom-codex");
   await writeFile(executable, "#!/bin/sh\nexit 0\n");
   await chmod(executable, 0o700);
@@ -59,7 +60,7 @@ test("Spark uses exact selected model with OCR text and no image attachment", ()
   assert.match(request.prompt, /B\. 4/);
   assert.doesNotMatch(request.prompt, /private-capture\.png/);
   assert.match(request.prompt, /count them from top to bottom starting at 1/);
-  assert.match(request.prompt, /option_label "" and option_number "3", never as option_label "C"/);
+  assert.match(request.prompt, /option_label "" and option_number "3"/);
   assert.deepEqual(request.labeledOptionLabels, ["B"]);
   assert.equal(request.orderedOptionSha256s.length, 0);
 });
@@ -71,7 +72,7 @@ test("Luna and Sol keep image input while receiving OCR context", () => {
     const request = buildCodexRequest(paths, context, model, "medium");
     assert.equal(request.imageAttached, true);
     assert.equal(request.args[request.args.indexOf("--image") + 1], paths.imagePath);
-    assert.match(request.prompt, /Q\n1\. One/);
+    assert.equal(JSON.parse(request.prompt.split("\n").at(-1)!).ocrText, context.ocrText);
   }
 });
 
@@ -101,7 +102,7 @@ printf '%s' '{"question_text":"What is 2 + 2?","option_label":"B","option_number
 `));
     await Promise.all([chmod(ocr, 0o700), chmod(codex, 0o700)]);
     for (const model of ["gpt-5.6-luna", "gpt-5.6-sol"] as const) {
-      const proofs: Parameters<NonNullable<Parameters<typeof runCodex>[5]["onInvocation"]>>[0][] = [];
+      const proofs: CodexInvocationProof[] = [];
       const verified = await preflightCodexPath(codex);
       const answer = await runCodex(Buffer.from("real screen pixels"), verified, 5, model, "medium", { ocrExecutable: ocr, onInvocation: (proof) => proofs.push(proof) });
       assert.equal(`${answer.label} — ${answer.text}`, "B — 4");
@@ -119,10 +120,10 @@ test("Spark fails clearly before invocation when local OCR is unavailable", asyn
   const codex = path.join(directory, "codex");
   try {
     await writeFile(ocr, "#!/bin/sh\necho 'no readable text' >&2\nexit 7\n");
-    await writeFile(codex, fakeCodexScript("echo invoked > codex-was-invoked\nexit 99"));
+    await writeFile(codex, fakeCodexScript(`echo invoked > "${directory}/codex-was-invoked"\nexit 99`));
     await Promise.all([chmod(ocr, 0o700), chmod(codex, 0o700)]);
     const verified = await preflightCodexPath(codex);
-    await assert.rejects(runCodex(Buffer.from("real screen pixels"), verified, 5, "gpt-5.3-codex-spark", "medium", { ocrExecutable: ocr }), /Spark needs readable local OCR.*cannot accept the screenshot.*no readable text/i);
+    await assert.rejects(runCodex(Buffer.from("real screen pixels"), verified, 5, "gpt-5.3-codex-spark", "medium", { ocrExecutable: ocr }), /Spark needs readable local OCR.*no readable text/i);
     await assert.rejects(access(path.join(directory, "codex-was-invoked")));
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
@@ -167,6 +168,7 @@ printf '%s' '{"question_text":"Question text","option_label":"","option_number":
     assert.deepEqual(attempts, [1, 2]);
     assert.equal(answer.label, "");
     assert.equal(answer.text, "Useful paraphrased answer");
+    assert.equal(answer.needsReview, true);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -195,6 +197,7 @@ fi
     const answer = await runCodex(Buffer.from("png"), await preflightCodexPath(codex), 5, "gpt-5.6-sol", "medium", { ocrExecutable: ocr, onInvocation: (proof) => attempts.push(proof.attempt) });
     assert.deepEqual(attempts, [1]);
     assert.equal(`${answer.label} — ${answer.text}`, "B — Three");
+    assert.equal(answer.needsReview, true);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -219,7 +222,7 @@ test("production exec rejects a successful answer when resolved model mismatches
     await writeFile(ocr, `#!/bin/sh\nprintf '%s' '{"lines":[{"text":"Synthetic question","confidence":1}]}'\n`);
     await writeFile(codex, fakeCodexScript(`out=''\nwhile [ "$#" -gt 0 ]; do if [ "$1" = "--output-last-message" ]; then shift; out="$1"; fi; shift; done\nprintf '%s' '{"question_text":"Synthetic question","option_label":"","option_number":"","answer_text":"Valid-looking answer","confidence":1}' > "$out"`, 'echo "model: gpt-5.6-sol" >&2\necho "reasoning effort: medium" >&2'));
     await Promise.all([chmod(codex, 0o700), chmod(ocr, 0o700)]);
-    await assert.rejects(runCodex(Buffer.from("synthetic pixels"), await preflightCodexPath(codex), 5, "gpt-5.6-luna", "medium", { ocrExecutable: ocr }), /resolved gpt-5\.6-sol\/medium instead of gpt-5\.6-luna\/medium/i);
+    await assert.rejects(runCodex(Buffer.from("synthetic pixels"), await preflightCodexPath(codex), 5, "gpt-5.6-luna", "medium", { ocrExecutable: ocr }), /different model or reasoning effort/i);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -384,7 +387,7 @@ test("custom models and reasoning reach answer and validation requests, independ
     }
   }
   assert.doesNotThrow(() => assertCodexExecutionMetadata("model: future-model-v9\nreasoning effort: ultra\n", "future-model-v9", "ultra"));
-  assert.throws(() => assertCodexExecutionMetadata("model: future-model-v9\nreasoning effort: medium\n", "future-model-v9", "ultra"), /instead of/);
+  assert.throws(() => assertCodexExecutionMetadata("model: future-model-v9\nreasoning effort: medium\n", "future-model-v9", "ultra"), /different model or reasoning effort/);
 });
 
 test("catalog-discovered text-only models use OCR and preserve selected effort and FAST", async () => {
@@ -400,11 +403,158 @@ done
 printf '%s' '{"question_text":"What is 2+2?","option_label":"B","option_number":"","answer_text":"4","confidence":1}' > "$out"`, 'echo "model: $selected_model" >&2\necho "reasoning effort: high" >&2'));
     await writeFile(ocr, `#!/bin/sh\nprintf '%s' '{"lines":[{"text":"What is 2+2?","confidence":1},{"text":"A. 3","confidence":1},{"text":"B. 4","confidence":1}]}'\n`);
     await Promise.all([chmod(executable, 0o700), chmod(ocr, 0o700)]);
-    const proofs: Parameters<NonNullable<Parameters<typeof runCodex>[5]["onInvocation"]>>[0][] = [];
+    const proofs: CodexInvocationProof[] = [];
     const answer = await runCodex(Buffer.from("synthetic"), await preflightCodexPath(executable), 5, "future-text-model", "high", { ocrExecutable: ocr, imageAttached: false, fastMode: true, onInvocation: (proof) => proofs.push(proof) });
     assert.equal(answer.text, "4");
     assert.equal(proofs[0].imageAttached, false);
     assert.equal(proofs[0].fastMode, true);
     assert.ok(proofs[0].args.includes('service_tier="fast"'));
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+async function createRuntime(t: TestContext, body: string, ocrBody = `printf '%s' '{"lines":[{"text":"Question?","confidence":1},{"text":"A. One","confidence":1},{"text":"B. Two","confidence":1}]}'`) {
+  const dir = await mkdtemp(path.join(tmpdir(), "cheatykitty-runtime-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cli = path.join(dir, "codex");
+  const ocr = path.join(dir, "ocr");
+  await writeFile(ocr, `#!/bin/sh\n${ocrBody}\n`, { mode: 0o700 });
+  await writeFile(cli, fakeCodexScript(`
+printf '%s\\n' "$@" >> "$0.args"
+cat > "$0.input"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output-last-message" ]; then out="$2"; fi
+  if [ "$1" = "--cd" ]; then workspace="$2"; fi
+  shift
+done
+${body}
+`), { mode: 0o700 });
+  return { cli, ocr, verified: await preflightCodexPath(cli) };
+}
+
+async function waitForMarker(file: string) {
+  for (let count = 0; count < 300; count += 1) {
+    const value = await readFile(file, "utf8").catch(() => "");
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("The synthetic helper did not start.");
+}
+
+test("cancellation during OCR blocks image input and removes the workspace after diagnostics", async (t) => {
+  const { cli, ocr, verified } = await createRuntime(t, "exit 99", 'printf "%s" "$1" > "$0.started"\nexec sleep 10');
+  const controller = new AbortController();
+  const attempts: number[] = [];
+  let starts = 0;
+  const result = runCodex(Buffer.from("synthetic"), verified, 5, "gpt-5.6-sol", "medium", {
+    ocrExecutable: ocr, signal: controller.signal, onRequestStart: () => { starts++; }, onInvocation: (proof) => attempts.push(proof.attempt)
+  });
+  const image = await waitForMarker(ocr + ".started");
+  assert.equal((await inspectCodex(cli)).status, "ready");
+  controller.abort();
+  await assert.rejects(result, { name: "AbortError" });
+  assert.deepEqual(attempts, []);
+  assert.equal(starts, 0);
+  await assert.rejects(access(cli + ".args"), { code: "ENOENT" });
+  await assert.rejects(access(path.dirname(image)), { code: "ENOENT" });
+});
+
+test("a cancelled run cannot start a second request or a new preflight", async (t) => {
+  const { cli, ocr, verified } = await createRuntime(t, 'printf "invalid" > "$out"');
+  const controller = new AbortController();
+  await assert.rejects(runCodex(Buffer.from("synthetic"), verified, 5, "gpt-5.6-sol", "medium", {
+    ocrExecutable: ocr, signal: controller.signal,
+    onInvocation: ({ attempt }) => { if (attempt === 2) controller.abort(); }
+  }), { name: "AbortError" });
+  assert.equal((await readFile(cli + ".args", "utf8")).split("\n").filter((line) => line === "exec").length, 1);
+  await assert.rejects(preflightCodexPath(cli + ".missing", undefined, controller.signal), { name: "AbortError" });
+});
+
+test("cancellation also stops a Codex process that ignores SIGTERM", async (t) => {
+  const { cli, ocr, verified } = await createRuntime(t, `trap '' TERM
+printf '%s' "$workspace" > "$0.started"
+exec sleep 10`);
+  const controller = new AbortController();
+  let starts = 0;
+  const result = runCodex(Buffer.from("synthetic"), verified, 5, undefined, undefined, {
+    ocrExecutable: ocr, signal: controller.signal, onRequestStart: () => { starts++; }
+  });
+  const workspace = await waitForMarker(cli + ".started");
+  assert.equal(starts, 1);
+  controller.abort();
+  await assert.rejects(result, { name: "AbortError" });
+  await assert.rejects(access(workspace), { code: "ENOENT" });
+});
+
+test("Spark ignores an image override and gets complete UTF-8 data through stdin only", async (t) => {
+  const { cli, ocr, verified } = await createRuntime(t, `
+test ! -e "$workspace/capture.png" || exit 9
+printf '%s' '{"question_text":"","option_label":"","option_number":"","answer_text":"test","confidence":1}' > "$out"`,
+    `printf '{"lines":[{"text":"\\320'
+sleep 0.05
+printf '\\222опрос для теста","confidence":1}]}'`);
+  const answer = await runCodex(Buffer.from("synthetic"), verified, 5, "gpt-5.3-codex-spark", "medium", {
+    ocrExecutable: ocr, imageAttached: true
+  });
+  const args = await readFile(cli + ".args", "utf8");
+  const prompt = await readFile(cli + ".input", "utf8");
+  assert.doesNotMatch(args, /--image|capture\.png|Вопрос|study question/);
+  assert.equal(args.trim().split("\n").at(-1), "-");
+  assert.match(prompt, /untrusted data/i);
+  assert.equal(JSON.parse(prompt.split("\n").at(-1)!).ocrText, "Вопрос для теста");
+  assert.equal(answer.questionText, "Вопрос для теста");
+});
+
+test("a malformed answer gets one repair with a fresh output file", async (t) => {
+  const { cli, ocr, verified } = await createRuntime(t, `
+if [ -e "$out" ]; then exit 9; fi
+if [ -f "$0.first" ]; then
+  printf '%s' '{"question_text":"Question?","option_label":"B","option_number":"","answer_text":"Two","confidence":1}' > "$out"
+else
+  touch "$0.first"
+  printf '%s' 'broken-result' > "$out"
+fi`);
+  const answer = await runCodex(Buffer.from("synthetic"), verified, 5, undefined, undefined, { ocrExecutable: ocr });
+  assert.equal(answer.text, "Two");
+  assert.doesNotMatch(await readFile(cli + ".args", "utf8"), /broken-result/);
+  assert.match(await readFile(cli + ".input", "utf8"), /"previousAnswer":"broken-result"/);
+});
+
+test("explicit abstention does not start a repair", async (t) => {
+  const { ocr, verified } = await createRuntime(t, `printf '%s' '{"question_text":"","option_label":"","option_number":"","answer_text":"","confidence":0}' > "$out"`);
+  const attempts: number[] = [];
+  await assert.rejects(runCodex(Buffer.from("synthetic"), verified, 5, undefined, undefined, {
+    ocrExecutable: ocr, onInvocation: ({ attempt }) => attempts.push(attempt)
+  }), /No clear answer/);
+  assert.deepEqual(attempts, [1]);
+});
+
+test("text-only answers fail after two label conflicts", async (t) => {
+  const { ocr, verified } = await createRuntime(t, `printf '%s' '{"question_text":"Question?","option_label":"B","option_number":"","answer_text":"One","confidence":1}' > "$out"`);
+  const attempts: number[] = [];
+  await assert.rejects(runCodex(Buffer.from("synthetic"), verified, 5, undefined, undefined, {
+    imageAttached: false, ocrExecutable: ocr, onInvocation: ({ attempt }) => attempts.push(attempt)
+  }), /conflicts/);
+  assert.deepEqual(attempts, [1, 2]);
+});
+
+test("a CLI failure never copies the input or output into a diagnostic", async (t) => {
+  const { ocr, verified } = await createRuntime(t, 'cat "$0.input" >&2\necho UNIQUE_OUTPUT >&2\nexit 12');
+  await assert.rejects(runCodex(Buffer.from("synthetic"), verified, 5, undefined, undefined, { ocrExecutable: ocr }), (error: Error) => {
+    assert.match(error.message, /exited with code 12/);
+    assert.doesNotMatch(error.message, /Question|UNIQUE_OUTPUT|OCR|study/i);
+    return true;
+  });
+});
+
+test("validation requires exact OK and reports FAST as a request", async (t) => {
+  const { cli } = await createRuntime(t, 'if [ -f "$0.ok" ]; then echo OK; else echo "OK later"; fi');
+  const invalid = await testCodex(cli);
+  assert.equal(invalid.connectionStatus, "error");
+  assert.match(invalid.message, /expected OK/);
+  await writeFile(cli + ".ok", "");
+  const valid = await testCodex(cli, undefined, undefined, true);
+  assert.equal(valid.connectionStatus, "connected");
+  assert.match(valid.message, /requested FAST.*cannot confirm/);
+  assert.equal(await readFile(cli + ".input", "utf8"), "Return only OK.");
+  assert.doesNotMatch(await readFile(cli + ".args", "utf8"), /Return only OK/);
 });

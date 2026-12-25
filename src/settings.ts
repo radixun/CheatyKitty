@@ -2,11 +2,14 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Settings } from "./types";
 import { DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, normalizeModel, normalizeReasoningEffort } from "./model-options";
+import { resemblesApiKey } from "./provider-types";
 
 export const DEFAULT_SETTINGS: Settings = {
+  providerId: "codex",
   codexPath: "",
   timeoutSeconds: 90,
   captureMode: "display",
+  textOnly: false,
   model: DEFAULT_MODEL,
   reasoningEffort: DEFAULT_REASONING_EFFORT,
   fastMode: false,
@@ -31,15 +34,39 @@ export function sanitizeAutoInterval(value: unknown): number {
 
 type SettingsInput = Partial<Settings> & { codexExecutable?: unknown; codexCliPath?: unknown };
 
+function validProviderId(value: unknown): value is string {
+  return value === "codex" || (typeof value === "string" &&
+    /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value));
+}
+
+function unavailableSettings(): Settings {
+  return { ...DEFAULT_SETTINGS, providerId: "missing", textOnly: true };
+}
+
 export function sanitizeSettings(settings: SettingsInput): Settings {
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) return unavailableSettings();
+  // Legacy settings had no provider or model history. API profiles always specify the image policy.
+  if (settings.providerId === undefined && settings.recentModels !== undefined) return unavailableSettings();
+  const providerId = settings.providerId === undefined ? "codex" : settings.providerId;
+  if (!validProviderId(providerId)) return unavailableSettings();
+  if ((providerId !== "codex" || settings.textOnly !== undefined) && typeof settings.textOnly !== "boolean") {
+    return unavailableSettings();
+  }
+  if (typeof settings.model === "string" && resemblesApiKey(settings.model)) return unavailableSettings();
   const legacyPath = typeof settings.codexExecutable === "string" ? settings.codexExecutable :
     typeof settings.codexCliPath === "string" ? settings.codexCliPath : "";
   const interactionMode = settings.interactionMode === "auto" ? "auto" : "manual";
+  const recent = Object.entries(settings.recentModels ?? {}).filter(([id, value]) =>
+    validProviderId(id) && typeof value === "string" && value.trim() && value.length <= 256 && !resemblesApiKey(value)
+  ).slice(-100);
   return {
+    providerId,
+    ...(recent.length && { recentModels: Object.fromEntries(recent) }),
     codexPath: typeof settings.codexPath === "string" ? settings.codexPath.trim() : legacyPath.trim(),
     timeoutSeconds: Number.isFinite(settings.timeoutSeconds) ? Math.max(15, Math.min(300, Number(settings.timeoutSeconds))) : 90,
     captureMode: interactionMode === "auto" ? "display" : settings.captureMode === "area" ? "area" : "display",
-    model: normalizeModel(settings.model),
+    textOnly: settings.textOnly === true,
+    model: providerId === "codex" ? normalizeModel(settings.model) : typeof settings.model === "string" ? settings.model.trim() : "",
     reasoningEffort: normalizeReasoningEffort(settings.reasoningEffort),
     fastMode: settings.fastMode === true,
     autoIntervalSeconds: sanitizeAutoInterval(settings.autoIntervalSeconds),
@@ -53,18 +80,18 @@ export function sanitizeSettings(settings: SettingsInput): Settings {
 }
 
 export async function loadSettingsWithFallback(primaryUserData: string, legacyUserData: string): Promise<{ settings: Settings; migrated: boolean }> {
-  try {
-    const parsed = JSON.parse(await readFile(path.join(primaryUserData, "settings.json"), "utf8")) as Partial<Settings>;
-    return { settings: sanitizeSettings(parsed), migrated: false };
-  } catch (error) {
-    if (!isMissingFile(error)) return { settings: { ...DEFAULT_SETTINGS }, migrated: false };
+  for (const [directory, migrated] of [[primaryUserData, false], [legacyUserData, true]] as const) {
     try {
-      const parsed = JSON.parse(await readFile(path.join(legacyUserData, "settings.json"), "utf8")) as Partial<Settings>;
-      return { settings: { ...sanitizeSettings(parsed), codexPath: "" }, migrated: true };
-    } catch {
-      return { settings: { ...DEFAULT_SETTINGS }, migrated: false };
+      const bytes = await readFile(path.join(directory, "settings.json"));
+      const settings = sanitizeSettings(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+      if (settings.providerId === "missing") return { settings, migrated: false };
+      if (migrated) settings.codexPath = "";
+      return { settings, migrated };
+    } catch (error) {
+      if (!isMissingFile(error)) return { settings: unavailableSettings(), migrated: false };
     }
   }
+  return { settings: { ...DEFAULT_SETTINGS }, migrated: false };
 }
 
 function isMissingFile(error: unknown): boolean {

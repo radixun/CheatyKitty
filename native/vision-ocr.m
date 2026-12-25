@@ -33,15 +33,28 @@ int main(int argc, const char *argv[]) {
     observations = [observations sortedArrayUsingComparator:^NSComparisonResult(VNRecognizedTextObservation *left, VNRecognizedTextObservation *right) {
       CGFloat leftTop = CGRectGetMaxY(left.boundingBox);
       CGFloat rightTop = CGRectGetMaxY(right.boundingBox);
-      if (fabs(leftTop - rightTop) > 0.012) return leftTop > rightTop ? NSOrderedAscending : NSOrderedDescending;
-      CGFloat leftX = CGRectGetMinX(left.boundingBox);
-      CGFloat rightX = CGRectGetMinX(right.boundingBox);
-      if (leftX == rightX) return NSOrderedSame;
-      return leftX < rightX ? NSOrderedAscending : NSOrderedDescending;
+      if (leftTop == rightTop) return NSOrderedSame;
+      return leftTop > rightTop ? NSOrderedAscending : NSOrderedDescending;
     }];
 
+    // Use the top of the first box as the fixed limit for each row.
+    NSMutableArray *ordered = [NSMutableArray arrayWithCapacity:observations.count];
+    for (NSUInteger first = 0; first < observations.count;) {
+      CGFloat top = CGRectGetMaxY(observations[first].boundingBox);
+      NSUInteger end = first + 1;
+      while (end < observations.count && top - CGRectGetMaxY(observations[end].boundingBox) <= 0.012) ++end;
+      NSArray *row = [observations subarrayWithRange:NSMakeRange(first, end - first)];
+      [ordered addObjectsFromArray:[row sortedArrayWithOptions:NSSortStable usingComparator:^NSComparisonResult(VNRecognizedTextObservation *left, VNRecognizedTextObservation *right) {
+        CGFloat leftX = CGRectGetMinX(left.boundingBox);
+        CGFloat rightX = CGRectGetMinX(right.boundingBox);
+        if (leftX == rightX) return NSOrderedSame;
+        return leftX < rightX ? NSOrderedAscending : NSOrderedDescending;
+      }]];
+      first = end;
+    }
+
     NSMutableArray *lines = [NSMutableArray array];
-    for (VNRecognizedTextObservation *observation in observations) {
+    for (VNRecognizedTextObservation *observation in ordered) {
       VNRecognizedText *candidate = [[observation topCandidates:1] firstObject];
       NSString *text = [candidate.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
       if (text.length == 0) continue;

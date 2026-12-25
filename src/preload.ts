@@ -1,8 +1,17 @@
 import { contextBridge, ipcRenderer } from "electron";
+import type { ProviderConnection, ProviderDraft } from "./provider-types";
+import type { CatalogModel } from "./model-catalog";
 import type { CodexDiagnostic, CodexTestResult, Settings } from "./types";
 
 contextBridge.exposeInMainWorld("cheatykitty", {
+  providers: (): Promise<ProviderConnection[]> => ipcRenderer.invoke("providers:list"),
+  saveProvider: (draft: ProviderDraft): Promise<ProviderConnection> => ipcRenderer.invoke("providers:save", draft),
+  removeProvider: (id: string): Promise<void> => ipcRenderer.invoke("providers:remove", id),
+  providerModels: (id: string): Promise<CatalogModel[]> => ipcRenderer.invoke("providers:models", id),
+  testProvider: (id: string, model: string): Promise<CodexTestResult> => ipcRenderer.invoke("providers:test", id, model),
   getSettings: (): Promise<Settings> => ipcRenderer.invoke("settings:get"),
+  getShortcutStatus: (): Promise<string> => ipcRenderer.invoke("shortcut:status"),
+  setAutoActive: (active: boolean): void => ipcRenderer.send("auto:active", active),
   saveSettings: (settings: Settings): Promise<Settings> => ipcRenderer.invoke("settings:save", settings),
   previewOpacity: (opacity: number): Promise<void> => ipcRenderer.invoke("settings:preview-opacity", opacity),
   onOpacity: (callback: (opacity: number) => void): void => {

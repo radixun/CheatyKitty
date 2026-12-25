@@ -1,16 +1,20 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { access, constants, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
+import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual, promisify } from "node:util";
+import { checkPackagedParser } from "./check-packaged-parser.mjs";
 
 const run = promisify(execFile);
 const root = path.resolve(import.meta.dirname, "..");
 const temporary = await mkdtemp(path.join(tmpdir(), "cheatykitty-parity-"));
 const freshDist = path.join(temporary, "dist");
 const extracted = path.join(temporary, "asar");
-const asarPath = path.join(root, "release/mac-arm64/CheatyKitty.app/Contents/Resources/app.asar");
+const application = process.argv.find(arg => arg.startsWith("--app="))?.slice(6) || "release/mac-arm64/CheatyKitty.app";
+const resources = path.resolve(root, application, "Contents/Resources");
+const asarPath = path.join(resources, "app.asar");
 
 async function filesBelow(directory, prefix = "") {
   const entries = await readdir(directory, { withFileTypes: true });
@@ -55,15 +59,20 @@ try {
   ]);
   const runtimePackageKeys = ["name", "version", "private", "description", "author", "main", "license", "engines"];
   const expectedRuntimePackage = Object.fromEntries(runtimePackageKeys.map((key) => [key, sourcePackage[key]]));
-  if (JSON.stringify(packagedPackage) !== JSON.stringify(expectedRuntimePackage)) throw new Error("electron-builder runtime package metadata differs from the exact source projection");
+  if (!isDeepStrictEqual(packagedPackage, expectedRuntimePackage)) throw new Error("The runtime metadata does not match the source package.");
+  for (const { from, to } of sourcePackage.build.extraResources) {
+    await equalFiles(path.join(root, from), path.join(resources, to), `Electron notice ${to}`);
+  }
   const helperHashes = {};
   for (const helper of ["sck-capture", "vision-ocr"]) {
-    helperHashes[helper] = await equalFiles(path.join(root, "dist/native", helper), path.join(root, "release/mac-arm64/CheatyKitty.app/Contents/Resources/app.asar.unpacked/dist/native", helper), `native helper ${helper}`);
+    const packaged = path.join(resources, "app.asar.unpacked/dist/native", helper);
+    await access(packaged, constants.X_OK);
+    helperHashes[helper] = await equalFiles(path.join(root, "dist/native", helper), packaged, `native helper ${helper}`);
   }
-  const packagedParser = await readFile(path.join(extracted, "dist/question-options.js"), "utf8");
-  for (const marker of ["bestSequentialCluster", "<= .008", ">= .8", "vision-image", "orderedMatches.length === 1"]) {
-    if (!packagedParser.includes(marker)) throw new Error(`Packaged parser is missing current sequential/geometry marker: ${marker}`);
-  }
+  if (!compiledFiles.includes("question-options.js")) throw new Error("The fresh build does not contain the parser.");
+  const parserPath = path.join(extracted, "dist/question-options.js");
+  const packagedParser = await readFile(parserPath);
+  checkPackagedParser(await import(pathToFileURL(parserPath).href));
   const sourceFiles = [
     ...(await filesBelow(path.join(root, "src"))).map((file) => path.join("src", file)),
     ...(await filesBelow(path.join(root, "native"))).map((file) => path.join("native", file)),
@@ -75,7 +84,7 @@ try {
     status: "PASS", compiledFileCount: compiledFiles.length, rendererFileCount: rendererFiles.length,
     sourceTreeSha256: sourceTreeHash.digest("hex"), compiledSetSha256: digest(compiledHashes.join("\n")),
     packagedParserSha256: digest(packagedParser), helperSha256: helperHashes,
-    parserMarkers: { sequentialCluster: true, strictLeftEdge008: true, coherentHeightRatio: true, explicitAnswerAuthority: true, orderedCanonicalization: true }
+    parserBehavior: { labeledChoices: true, scatteredNoise: true, orderedChoices: true, visionReview: true, ocrConflictRejected: true }
   };
   if (process.argv.includes("--json")) process.stdout.write(JSON.stringify(report));
   else console.log(`Source/dist/ASAR parity PASS: ${report.sourceTreeSha256}; packaged parser ${report.packagedParserSha256}`);

@@ -12,6 +12,10 @@ Include the affected revision, macOS version and architecture, impact, reproduct
 
 ## Security boundaries
 
-CheatyKitty delegates authentication and model access to the local Codex CLI. It must not request, copy, persist, or log API keys, cookies, or ChatGPT/Codex session material. Screen capture content is sensitive; reports and fixtures must use synthetic content.
+Codex CLI manages its own sign-in. The app does not import cookies, ChatGPT sessions or keys from other tools.
+
+For direct API connections, enter a key only in the API key field. The main process uses Electron safeStorage and macOS Keychain to protect the key. It saves encrypted keys and connection metadata in the private providers.json file. It does not return saved keys to the settings page. The connection name, base URL and model history are plain text. Keep credentials out of these fields. Removing a connection deletes the local entry. Revoke the key at the provider if necessary.
+
+Opening Settings requests catalogs from saved connections. The selected provider receives test requests and question data. Use a trusted endpoint. A local server can forward data to another service. The app blocks redirects and requires HTTPS except on loopback. A provider can retain a request after local cancellation. Use synthetic data for reports and fixtures.
 
 The current build is unsigned and not notarized. Verify a release checksum before bypassing Gatekeeper. Content protection is best effort and is not a guarantee against third-party recording.

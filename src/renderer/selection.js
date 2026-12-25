@@ -5,7 +5,10 @@ let start = null;
 
 api.onSelectionImage(({ dataUrl }) => { image.src = dataUrl; });
 document.addEventListener("mousedown", (event) => {
+  if (event.button !== 0) return;
+  event.preventDefault();
   start = { x: event.clientX, y: event.clientY };
+  document.querySelector(".hint").hidden = true;
   selection.style.display = "block";
 });
 document.addEventListener("mousemove", (event) => {
@@ -18,7 +21,7 @@ document.addEventListener("mousemove", (event) => {
   selection.style.height = `${Math.abs(event.clientY - start.y)}px`;
 });
 document.addEventListener("mouseup", (event) => {
-  if (!start) return;
+  if (!start || event.button !== 0) return;
   const rect = { x: Math.min(start.x, event.clientX), y: Math.min(start.y, event.clientY), width: Math.abs(event.clientX - start.x), height: Math.abs(event.clientY - start.y) };
   start = null;
   api.selectArea(rect);

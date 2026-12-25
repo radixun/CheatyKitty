@@ -1,25 +1,13 @@
-import { spawn } from "node:child_process";
 import { mkdtemp, mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { runCaptureTool, withTestProfile } from "./test-session.mjs";
 
 const require = createRequire(import.meta.url);
 const selectedModel = process.argv[2] || "gpt-5.6-luna";
 const selectedEffort = process.argv[3] || "medium";
 const variant = process.argv[4] === "numeric" ? "numeric" : "letter";
-
-function spawnChecked(executable, args) {
-  return new Promise((resolve, reject) => {
-    const env = { ...process.env };
-    delete env.ELECTRON_RUN_AS_NODE;
-    const child = spawn(executable, args, { env, stdio: ["ignore", "pipe", "pipe"] });
-    let stderr = "";
-    child.stderr.on("data", (chunk) => { stderr += String(chunk); });
-    child.on("error", reject);
-    child.on("close", (code) => code === 0 ? resolve() : reject(new Error(`Synthetic PNG renderer failed (${code}): ${stderr}`)));
-  });
-}
 
 const isolatedRoot = await mkdtemp(path.join(tmpdir(), "cheatykitty-e2e-"));
 const codexTmp = path.join(isolatedRoot, "codex-tmp");
@@ -27,16 +15,17 @@ const pngPath = path.join(isolatedRoot, "synthetic-question.png");
 await mkdir(codexTmp, { mode: 0o700 });
 
 try {
-  const electron = path.resolve("node_modules/electron/dist/Electron.app/Contents/MacOS/Electron");
+  const electron = (await import("electron")).default;
   const renderer = path.resolve("scripts/generate-synthetic-png.cjs");
-  await spawnChecked(electron, [renderer, pngPath, variant]);
+  await withTestProfile("renderer", ({ env, userData }) =>
+    runCaptureTool(electron, [renderer, pngPath, variant, `--user-data-dir=${userData}`], { env }));
   const png = await readFile(pngPath);
   if (png.length < 100) throw new Error("Synthetic PNG is unexpectedly empty");
 
   process.env.TMPDIR = codexTmp;
   const { preflightCodex, runCodex } = require("../dist/codex.js");
   const executable = await preflightCodex("");
-  console.log(`E2E checkpoint: invoking ${executable.path} through runCodex with ${png.length}-byte PNG; model=${selectedModel}; reasoning=${selectedEffort}`);
+  console.log(`Run Codex with a ${png.length}-byte synthetic PNG.`);
   const invocations = [];
   const answer = await runCodex(png, executable, 180, selectedModel, selectedEffort, {
     ocrExecutable: process.env.CHEATYKITTY_OCR_HELPER || path.resolve("dist/native/vision-ocr"),
@@ -47,16 +36,17 @@ try {
   const raw = JSON.parse(answer.raw);
   if (!raw || typeof raw !== "object") throw new Error("Codex raw output is not a JSON object");
   if (!answer.questionText || !answer.label || !answer.text || answer.confidence === null) {
-    throw new Error(`Parsed answer is incomplete: ${JSON.stringify(answer)}`);
+    throw new Error("The parsed answer is incomplete.");
   }
   const expected = variant === "numeric" ? { label: "2", text: "7" } : { label: "B", text: "4" };
   if (answer.label.toUpperCase() !== expected.label || answer.text.trim() !== expected.text) {
-    throw new Error(`Unexpected synthetic answer: ${answer.label} — ${answer.text}`);
+    throw new Error("The answer does not match the synthetic question.");
   }
-  if (!invocations.length || invocations.some((proof) => proof.model !== selectedModel || proof.reasoningEffort !== selectedEffort || !proof.prompt.includes(proof.ocrText))) throw new Error(`Invocation proof does not preserve selected model/effort/OCR text: ${JSON.stringify(invocations.map(({ model, reasoningEffort, imageAttached, attempt }) => ({ model, reasoningEffort, imageAttached, attempt })))}`);
+  const includesOcr = (proof) => proof.prompt.includes(JSON.stringify(proof.ocrText.slice(0, 12000)));
+  if (!invocations.length || invocations.some((proof) => proof.model !== selectedModel || proof.reasoningEffort !== selectedEffort || !includesOcr(proof))) throw new Error("The request does not match the model, reasoning effort, or OCR text.");
   const spark = selectedModel === "gpt-5.3-codex-spark";
   if (invocations.some((proof) => proof.imageAttached === spark || proof.args.includes("--image") === spark || (spark && proof.args.includes(pngPath)))) throw new Error(`Input mode mismatch for ${selectedModel}`);
-  console.log(`E2E invocation proof: ${JSON.stringify(invocations.map((proof) => { const modelIndex = proof.args.indexOf("--model"); return { attempt: proof.attempt, model: proof.model, reasoningEffort: proof.reasoningEffort, argvModelSegment: proof.args.slice(modelIndex, modelIndex + 4), imageAttached: proof.imageAttached, hasOcrText: proof.prompt.includes(proof.ocrText), hasImageFlag: proof.args.includes("--image"), inputMode: proof.imageAttached ? "image+local-ocr" : "local-ocr-text-only" }; }))}`);
+  console.log(`E2E invocation proof: ${JSON.stringify(invocations.map((proof) => ({ attempt: proof.attempt, imageAttached: proof.imageAttached, hasOcrText: includesOcr(proof), hasImageFlag: proof.args.includes("--image") })))}`);
 
   const leftovers = await readdir(codexTmp);
   if (leftovers.length !== 0) throw new Error(`Temporary artifacts remain after success: ${leftovers.join(", ")}`);

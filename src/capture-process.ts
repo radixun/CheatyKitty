@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { compactProcessDiagnostic } from "./codex";
 
 export interface CaptureProcessOptions {
+  signal?: AbortSignal;
   timeoutMs?: number;
   terminateGraceMs?: number;
   maxStdoutBytes?: number;
@@ -28,12 +29,12 @@ const DEFAULT_STDERR_LIMIT = 64 * 1024;
 
 export function runCaptureHelper(executable: string, args: string[], options: CaptureProcessOptions = {}): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    options.signal?.throwIfAborted();
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const graceMs = options.terminateGraceMs ?? 750;
     const maxStdoutBytes = options.maxStdoutBytes ?? DEFAULT_STDOUT_LIMIT;
     const maxStderrBytes = options.maxStderrBytes ?? DEFAULT_STDERR_LIMIT;
     const child = spawn(executable, args, { shell: false, stdio: ["ignore", "pipe", "pipe"] });
-    options.onProcess?.(child);
     let stdout: Buffer[] = [];
     let stderr: Buffer[] = [];
     let stdoutBytes = 0;
@@ -50,11 +51,14 @@ export function runCaptureHelper(executable: string, args: string[], options: Ca
 
     const timeoutTimer = setTimeout(() => requestStop(new Error(`ScreenCaptureKit helper timed out after ${Math.ceil(timeoutMs / 1000)} seconds.`)), timeoutMs);
     timeoutTimer.unref();
+    const abort = () => requestStop(new Error("Cancelled"));
+    options.signal?.addEventListener("abort", abort, { once: true });
 
     const finish = (callback: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
+      options.signal?.removeEventListener("abort", abort);
       if (forceKillTimer) clearTimeout(forceKillTimer);
       options.onProcess?.(null);
       callback();
@@ -90,5 +94,6 @@ export function runCaptureHelper(executable: string, args: string[], options: Ca
       stderr = [];
       resolve(image);
     }));
+    options.onProcess?.(child);
   });
 }

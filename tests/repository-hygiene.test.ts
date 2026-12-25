@@ -4,6 +4,18 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+test("hygiene reports the file and line without logging matched data", async () => {
+  const { scan } = await import("../scripts/repo-hygiene.mjs");
+  const marker = "synthetic".repeat(4);
+  const text = ["first line", "sk-" + marker, "cookie=" + marker, "api_key=" + marker].join("\n");
+  assert.deepEqual(scan("fixture.txt", text), [
+    "fixture.txt:2: OpenAI-style secret",
+    "fixture.txt:4: credential assignment",
+    "fixture.txt:3: cookie or session assignment"
+  ]);
+  assert.deepEqual(scan("git history metadata", text).map((finding: string) => finding.includes(marker)), [false, false, false]);
+});
+
 test("hygiene inventories source with either Git metadata layout and ignores scratch output", async () => {
   const { filesBelow } = await import("../scripts/repo-hygiene.mjs");
   const directory = await mkdtemp(path.join(tmpdir(), "cheatykitty-hygiene-"));

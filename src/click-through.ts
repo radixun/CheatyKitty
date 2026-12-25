@@ -1,8 +1,8 @@
-export type PointerRegion = "none" | "drag" | "settings" | "quit";
+export type PointerRegion = "none" | "drag" | "settings" | "quit" | "auto" | "scroll";
 export type InteractiveRegion = Exclude<PointerRegion, "none">;
 export interface Point { x: number; y: number; }
 export interface RegionRect extends Point { width: number; height: number; }
-export type HitRegions = Record<InteractiveRegion, RegionRect>;
+export type HitRegions = Record<"drag" | "settings" | "quit", RegionRect> & Partial<Record<"auto" | "scroll", RegionRect>>;
 export interface ClickThroughContext { pointerRegion: PointerRegion; }
 
 export function shouldIgnoreMainMouseEvents(context: ClickThroughContext): boolean {
@@ -16,6 +16,8 @@ function contains(rect: RegionRect, point: Point): boolean {
 export function hitTestPointerRegion(regions: HitRegions | null, point: Point): PointerRegion {
   if (!regions) return "none";
   if (contains(regions.quit, point)) return "quit";
+  if (regions.auto && contains(regions.auto, point)) return "auto";
+  if (regions.scroll && contains(regions.scroll, point)) return "scroll";
   if (contains(regions.settings, point)) return "settings";
   if (contains(regions.drag, point)) return "drag";
   return "none";

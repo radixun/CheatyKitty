@@ -6,7 +6,7 @@ app.whenReady().then(async () => {
   const requestedVariant = process.argv[2] || "letter";
   const variant = ["numeric", "singleline", "it-output", "it-promises", "it-snapshot", "it-rust", "it-typescript", "it-sql", "it-network"].includes(requestedVariant) ? requestedVariant : "letter";
   if (!readyPath) throw new Error("CHEATYKITTY_RUNTIME_BACKGROUND_READY is required");
-  const bounds = screen.getPrimaryDisplay().bounds;
+  const { bounds, id: displayId } = screen.getPrimaryDisplay();
   const question = variant === "numeric" ? "What is 3 + 4?" : "What is 2 + 2?";
   const options = variant === "numeric" ? ["1. 6", "2. 7", "3. 8"] : ["A. 3", "B. 4", "C. 5"];
   const complex = {
@@ -72,5 +72,5 @@ app.whenReady().then(async () => {
   window.focus();
   window.moveTop();
   await new Promise((resolve) => setTimeout(resolve, 800));
-  await writeFile(readyPath, JSON.stringify({ pid: process.pid, bounds, variant, question, options }));
+  await writeFile(readyPath, JSON.stringify({ pid: process.pid, bounds, displayId, variant }));
 });

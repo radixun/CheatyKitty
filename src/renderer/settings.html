@@ -10,53 +10,108 @@
 <body class="settings-body">
   <main class="panel settings-panel">
     <header class="titlebar"><div class="brand-block"><span class="brand">Settings</span></div><button id="closeSettings" class="icon-button" aria-label="Close Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17" /></svg></button></header>
+
+    <nav class="tabs" role="tablist" aria-label="Settings">
+      <button id="modelsTab" role="tab" aria-controls="modelsPanel" aria-selected="true">Models</button>
+      <button id="connectionsTab" role="tab" aria-controls="connectionsPanel" aria-selected="false" tabindex="-1">Connections</button>
+      <button id="captureTab" role="tab" aria-controls="capturePanel" aria-selected="false" tabindex="-1">Capture</button>
+    </nav>
     <div class="settings-content">
-      <section class="settings-section">
-        <span class="eyebrow">Codex CLI connection</span>
-        <h1>Local executable</h1>
-        <p class="helper prominent">CheatyKitty runs a local <code>codex</code> executable. This is a file path, not a URL or API endpoint.</p>
-        <div class="field-group"><label for="codexPath">Saved executable override</label><div class="path-row"><input id="codexPath" placeholder="Auto-detect from PATH and installed apps" spellcheck="false" /><button id="browseButton" class="secondary">Choose executable</button></div></div>
-        <div class="button-row"><button id="detectButton" class="secondary">Auto-detect / Refresh</button><button id="testButton" class="secondary">Test connection + model</button></div>
+      <section id="modelsPanel" role="tabpanel" aria-labelledby="modelsTab">
+        <div class="pair">
+          <div class="field-group"><label for="providerId">Provider</label><select id="providerId"></select></div>
+          <div class="field-group"><label for="modelId">Model ID</label><input id="modelId" list="modelSuggestions" autocomplete="off" spellcheck="false" placeholder="Select below or type an ID" aria-describedby="modelCatalogStatus" /><datalist id="modelSuggestions"></datalist></div>
+        </div>
+        <div id="codexOptions" class="pair">
+          <div class="field-group"><label for="reasoningEffort">Reasoning effort</label><input id="reasoningEffort" list="reasoningSuggestions" autocomplete="off" spellcheck="false" /><datalist id="reasoningSuggestions"></datalist></div>
+          <div><label class="fast-option" for="fastMode"><input id="fastMode" type="checkbox" aria-describedby="fastHelp" />FAST</label><p id="fastHelp" class="helper"></p></div>
+        </div>
+        <div class="route-info">
+          <label class="fast-option" for="textOnly"><input id="textOnly" type="checkbox" aria-describedby="captureInputHelp" />Send only OCR text</label>
+          <p id="captureInputHelp" class="helper" role="status"></p>
+        </div>
+        <div class="test-row">
+          <button id="testButton" class="secondary">Test model</button>
+          <p id="modelStatus" class="helper" role="status">No test yet. A test sends a short text request and can use your allowance.</p>
+        </div>
+        <div class="catalog-head">
+          <h1>All models</h1>
+          <button id="refreshModels" class="secondary">Refresh</button>
+          <button id="addShortcut" class="secondary">Add provider</button>
+        </div>
+        <input id="modelSearch" type="search" aria-label="Search all models and providers" placeholder="Search by model or provider" autocomplete="off" spellcheck="false" />
+        <p id="modelCatalogStatus" class="helper" role="status"></p>
+        <p id="catalogErrors" class="helper" role="status"></p>
+        <div id="modelList" role="listbox" aria-label="Available models"></div>
+      </section>
+      <section id="connectionsPanel" role="tabpanel" aria-labelledby="connectionsTab" hidden>
+        <div id="providerHome">
+          <div class="catalog-head"><h1>Connections</h1><button id="addProvider" class="primary">Add provider</button></div>
+          <p class="helper">You can add several accounts for one service. Select Use to choose a model.</p>
+          <div id="connectionsList"></div>
+          <details id="codexDetails">
+            <summary>Codex CLI settings and diagnostics</summary>
+        <div class="field-group"><label for="codexPath">Codex executable</label><div class="path-row"><input id="codexPath" placeholder="Auto-detect from PATH and installed apps" spellcheck="false" /><button id="browseButton" class="secondary">Choose executable</button></div></div>
+        <div class="button-row"><button id="detectButton" class="secondary">Auto-detect</button></div>
         <div id="codexDiagnostic" class="connection-card" data-status="loading" aria-live="polite">
           <div><span class="card-label">Active path</span><strong id="activePath">Detecting…</strong></div>
-          <div class="diagnostic-grid"><span><span class="card-label">Source / status</span><strong id="sourceStatus">—</strong></span><span><span class="card-label">CLI version</span><strong id="cliVersion">—</strong></span><span><span class="card-label">Authentication</span><strong id="authStatus">—</strong></span><span><span class="card-label">Model</span><strong id="modelStatus">Not tested</strong></span><span><span class="card-label">Connection</span><strong id="connectionStatus">Checking</strong></span></div>
+          <div class="diagnostic-grid"><span><span class="card-label">Source / status</span><strong id="sourceStatus">—</strong></span><span><span class="card-label">CLI version</span><strong id="cliVersion">—</strong></span><span><span class="card-label">Authentication</span><strong id="authStatus">—</strong></span><span><span class="card-label">Connection</span><strong id="connectionStatus">Checking</strong></span></div>
           <p id="diagnosticMessage" class="helper"></p>
         </div>
-        <p class="onboarding">First time on this Mac? Install Codex CLI, run <code>codex login</code> in Terminal, finish ChatGPT sign-in, then click Refresh. CheatyKitty never reads or displays auth secrets.</p>
-      </section>
 
-      <section class="settings-section model-section">
-        <span class="eyebrow">Model</span>
-        <fieldset id="modelSelector" class="model-selector" aria-labelledby="modelSelectorLegend">
-          <legend id="modelSelectorLegend">Model and reasoning</legend>
-          <div class="model-options">
-            <div class="field-group"><label for="modelId">Model ID</label><input id="modelId" list="modelSuggestions" autocomplete="off" spellcheck="false" aria-describedby="modelCatalogStatus" /><datalist id="modelSuggestions"></datalist></div>
-            <div class="field-group"><label for="reasoningEffort">Reasoning effort</label><input id="reasoningEffort" list="reasoningSuggestions" autocomplete="off" spellcheck="false" /><datalist id="reasoningSuggestions"></datalist></div>
-          </div>
-          <label class="fast-option" for="fastMode"><input id="fastMode" type="checkbox" aria-describedby="fastHelp" />FAST</label>
-          <p id="fastHelp" class="helper">Faster processing where supported. May consume more usage.</p>
-          <p id="modelCatalogStatus" class="helper" role="status">Loading models from Codex CLI…</p>
-          <button id="refreshModels" class="secondary" type="button">Refresh models</button>
-        </fieldset>
-      </section>
-
-      <section class="settings-section compact-settings">
-        <span class="eyebrow">Capture trigger</span><h2>Choose one mode</h2>
-        <div class="mode-selector" role="radiogroup" aria-label="Capture trigger mode">
-          <label class="mode-option"><input type="radio" name="interactionMode" value="manual" checked /><span><strong>Manual</strong><small>Use your global shortcut</small></span></label>
-          <label class="mode-option"><input type="radio" name="interactionMode" value="auto" /><span><strong>Auto</strong><small>Runs only when the previous capture is done</small></span></label>
+            <p class="onboarding">Install Codex CLI and run <code>codex login</code> in Terminal. Select Auto-detect to clear a custom path. Save settings to apply a new path.</p>
+          </details>
         </div>
-        <div id="autoIntervalField" class="field-group range-field inactive" aria-disabled="true"><div class="range-label"><label for="autoInterval">Auto interval</label><output id="autoIntervalValue" for="autoInterval">5 s</output></div><input id="autoInterval" type="range" min="3" max="15" step="1" value="5" disabled /><p class="helper">First capture starts after this interval. Changing it safely resets the Auto timer.</p></div>
-        <div id="shortcutField" class="field-group"><label for="shortcutRecorder">Manual global shortcut</label><div class="shortcut-row"><button id="shortcutRecorder" class="shortcut-recorder" type="button" aria-describedby="shortcutHelp shortcutValidation">Record shortcut</button><button id="retryShortcut" class="secondary" type="button">Retry</button></div><p id="shortcutHelp" class="helper">Click, then press one modifier plus one key. Escape cancels recording.</p><p id="shortcutValidation" class="helper" aria-live="polite"></p></div>
-        <fieldset class="layout-selector"><legend>Result display</legend><div class="mode-selector" role="radiogroup" aria-label="Result display layout"><label class="mode-option"><input type="radio" name="resultLayout" value="question-answer" checked /><span><strong>Question + Answer</strong><small>Show both columns</small></span></label><label class="mode-option"><input type="radio" name="resultLayout" value="answer-only" /><span><strong>Answer only</strong><small>Use the full width for the answer</small></span></label></div></fieldset>
-        <div class="settings-grid"><div class="field-group"><label for="timeout">Timeout</label><div class="input-suffix"><input id="timeout" type="number" min="15" max="300" step="5" /><span>SEC</span></div></div><div class="field-group"><label for="captureMode">Capture</label><select id="captureMode"><option value="display">Current display</option><option value="area">Select area</option></select></div></div>
-        <div class="field-group opacity-field"><div class="range-label"><label for="overlayOpacity">Main overlay opacity</label><output id="opacityValue">100%</output></div><input id="overlayOpacity" type="range" min="25" max="100" step="1" value="100" /><p class="helper">Live preview affects only main; Settings stays opaque. Screenshots remain temporary.</p></div>
+        <form id="providerEditor" autocomplete="off" hidden>
+          <h1 id="editorTitle">Add provider</h1>
+          <div class="field-group"><label for="providerKind">Service or API format</label>
+            <select id="providerKind">
+              <option value="go">OpenCode Go</option>
+              <option value="openai">OpenAI Chat Completions / compatible</option>
+              <option value="responses">OpenAI Responses</option>
+              <option value="anthropic">Anthropic Messages</option>
+              <option value="gemini">Google Gemini</option>
+            </select>
+          </div>
+          <p id="goHelp" class="helper onboarding">Use a personal API key from your OpenCode Console workspace with Go. Go is designed for coding agents. Access and limits depend on your plan and workspace.</p>
+          <div class="field-group"><label for="providerName">Connection name</label><input id="providerName" required maxlength="100" spellcheck="false" /></div>
+          <div class="field-group"><label for="baseUrl">API base URL</label><input id="baseUrl" type="url" required spellcheck="false" aria-describedby="urlHelp"/><p class="helper" id="urlHelp">Include the API version. Use HTTPS or local HTTP. Do not include credentials.</p></div>
+          <div class="pair">
+            <div class="field-group"><label for="providerAuth">Authentication</label>
+              <select id="providerAuth"><option value="bearer">Bearer token</option><option value="x-api-key">x-api-key</option><option value="x-goog-api-key">x-goog-api-key</option><option value="api-key">api-key</option><option value="none">None</option></select>
+            </div>
+            <div class="field-group"><label for="imagePolicy">Image input</label>
+              <select id="imagePolicy"><option value="auto">Use model capabilities</option><option value="text">OCR text only</option><option value="image">Allow for unknown models</option></select>
+            </div>
+          </div>
+          <p id="policyHelp" class="helper">By default, models with unknown capabilities receive only OCR text.</p>
+          <div class="field-group" id="keyField"><label for="providerKey">API key</label>
+            <input id="providerKey" type="password" maxlength="8192" autocomplete="new-password" spellcheck="false" aria-describedby="keyHelp"/>
+            <p class="helper" id="keyHelp">macOS Keychain protects the encryption key. The app stores the encrypted API key on this Mac.</p>
+          </div>
+          <div class="button-row"><button type="button" class="secondary" id="cancelProvider">Cancel</button><button type="submit" class="primary" id="saveProvider">Save connection</button></div>
+          <p id="editorMessage" class="helper" role="alert"></p>
+        </form>
       </section>
+      <section id="capturePanel" class="settings-section compact-settings" role="tabpanel" aria-labelledby="captureTab" hidden>
+        <span class="eyebrow">Capture trigger</span><h2>Capture and display</h2>
+        <div class="mode-selector" role="radiogroup" aria-label="Capture trigger mode">
+          <label class="mode-option"><input type="radio" name="interactionMode" value="manual" checked /><span><strong>Manual</strong><small>Use the global shortcut</small></span></label>
+          <label class="mode-option"><input type="radio" name="interactionMode" value="auto" /><span><strong>Auto</strong><small>Select Start Auto on the panel</small></span></label>
+        </div>
+        <div id="autoIntervalField" class="field-group range-field inactive" aria-disabled="true"><div class="range-label"><label for="autoInterval">Auto interval</label><output id="autoIntervalValue" for="autoInterval">5 s</output></div><input id="autoInterval" type="range" min="3" max="15" step="1" value="5" disabled /><p class="helper">Move the panel to the display you want. Select Start Auto. This delay applies before the first capture and after each result.</p></div>
+        <div id="shortcutField" class="field-group"><label for="shortcutRecorder">Manual global shortcut</label><div class="shortcut-row"><button id="shortcutRecorder" class="shortcut-recorder" type="button" aria-describedby="shortcutHelp shortcutValidation">Record shortcut</button><button id="retryShortcut" class="secondary" type="button">Retry</button></div><p id="shortcutHelp" class="helper">Select the shortcut, then press a modifier and a key. Press Escape to cancel.</p><p id="shortcutValidation" class="helper" aria-live="polite"></p></div>
+        <fieldset class="layout-selector"><legend>Result display</legend><div class="mode-selector" role="radiogroup" aria-label="Result display layout"><label class="mode-option"><input type="radio" name="resultLayout" value="question-answer" checked /><span><strong>Question + Answer</strong><small>Show both columns</small></span></label><label class="mode-option"><input type="radio" name="resultLayout" value="answer-only" /><span><strong>Answer only</strong><small>Use the full width for the answer</small></span></label></div></fieldset>
+        <div class="settings-grid"><div class="field-group"><label for="timeout">Timeout</label><div class="input-suffix"><input id="timeout" type="number" min="15" max="300" step="1" required /><span>SEC</span></div></div><div class="field-group"><label for="captureMode">Capture</label><select id="captureMode"><option value="display">Current display</option><option value="area">Select area</option></select></div></div>
+        <div class="field-group opacity-field"><div class="range-label"><label for="overlayOpacity">Main overlay opacity</label><output id="opacityValue">100%</output></div><input id="overlayOpacity" type="range" min="25" max="100" step="1" value="100" /><p class="helper">The preview changes only the main panel. Settings stays opaque.</p></div>
+      </section>
+
     </div>
     <footer class="settings-footer"><p id="saveDiagnostic" class="diagnostic" aria-live="polite"></p><button id="saveButton" class="primary">Save settings</button></footer>
   </main>
   <script src="settings-actions.js"></script>
   <script src="shortcut-recorder-policy.js"></script>
+  <script src="provider-picker.js"></script>
   <script src="settings-renderer.js"></script>
 </body>
 </html>

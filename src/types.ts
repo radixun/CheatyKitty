@@ -4,9 +4,12 @@ export type ResultLayout = "question-answer" | "answer-only";
 import type { ModelId, ReasoningEffort } from "./model-options";
 
 export interface Settings {
+  providerId: string;
+  recentModels?: Record<string, string>;
   codexPath: string;
   timeoutSeconds: number;
   captureMode: CaptureMode;
+  textOnly: boolean;
   model: ModelId;
   reasoningEffort: ReasoningEffort;
   fastMode: boolean;
@@ -22,6 +25,7 @@ export interface QaAnswer {
   label: string;
   text: string;
   confidence: number | null;
+  needsReview?: boolean;
   raw: string;
 }
 
@@ -42,10 +46,10 @@ export interface CodexTestResult {
   message: string;
 }
 
-export type OverlayState =
+export type OverlayState = { settingsOpen: boolean; provider: string; inputMode: string } & (
   | { kind: "ready"; detail?: string; retainedAnswer?: QaAnswer; model: string; mode: InteractionMode; shortcut: string; autoActive: boolean; autoIntervalSeconds: number; resultLayout: ResultLayout }
   | { kind: "capturing"; retainedAnswer?: QaAnswer; model: string; mode: InteractionMode; shortcut: string; autoActive: boolean; autoIntervalSeconds: number; resultLayout: ResultLayout }
   | { kind: "thinking"; retainedAnswer?: QaAnswer; model: string; mode: InteractionMode; shortcut: string; autoActive: boolean; autoIntervalSeconds: number; resultLayout: ResultLayout }
   | { kind: "answer"; answer: QaAnswer; model: string; mode: InteractionMode; shortcut: string; autoActive: boolean; autoIntervalSeconds: number; resultLayout: ResultLayout }
-  | { kind: "cancelled"; retainedAnswer?: QaAnswer; model: string; mode: InteractionMode; shortcut: string; autoActive: boolean; autoIntervalSeconds: number; resultLayout: ResultLayout }
-  | { kind: "error"; message: string; retainedAnswer?: QaAnswer; model: string; mode: InteractionMode; shortcut: string; autoActive: boolean; autoIntervalSeconds: number; resultLayout: ResultLayout };
+  | { kind: "cancelled"; requestStarted: boolean; retainedAnswer?: QaAnswer; model: string; mode: InteractionMode; shortcut: string; autoActive: boolean; autoIntervalSeconds: number; resultLayout: ResultLayout }
+  | { kind: "error"; shortcutError?: boolean; message: string; retainedAnswer?: QaAnswer; model: string; mode: InteractionMode; shortcut: string; autoActive: boolean; autoIntervalSeconds: number; resultLayout: ResultLayout });

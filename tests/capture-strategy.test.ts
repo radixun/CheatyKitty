@@ -26,7 +26,7 @@ test("build packages a native macOS Vision OCR helper", async () => {
 
 test("area selection crops the already-filtered image after full-display capture", async () => {
   const main = await readFile("src/main.ts", "utf8");
-  assert.ok(main.indexOf("await captureDisplay()") < main.indexOf("await selectArea(image, display)"));
+  assert.match(main, /await captureDisplay\(display, signal\)[\s\S]*await selectArea\(image, display\)/);
   assert.match(main, /resolve\(image\.crop/);
 });
 
@@ -34,5 +34,5 @@ test("production Codex identity/auth preflight completes before screen capture",
   const main = await readFile("src/main.ts", "utf8");
   const flow = main.slice(main.indexOf("async function runQaFlow"), main.indexOf("function cancelQaFlow"));
   assert.ok(flow.indexOf("await preflightCodex") >= 0);
-  assert.ok(flow.indexOf("await preflightCodex") < flow.indexOf("await captureDisplay()"));
+  assert.ok(flow.indexOf("await preflightCodex") < flow.indexOf("await captureDisplay(display, signal)"));
 });

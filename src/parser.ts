@@ -1,39 +1,42 @@
 import type { QaAnswer } from "./types";
+import { AnswerResolutionError } from "./question-options";
 
-function normalizeConfidence(value: unknown): number | null {
-  if (typeof value === "string") {
-    const parsed = Number.parseFloat(value.replace("%", ""));
-    if (!Number.isFinite(parsed)) return null;
-    value = value.includes("%") ? parsed / 100 : parsed;
-  }
-  if (typeof value !== "number" || !Number.isFinite(value)) return null;
-  return Math.max(0, Math.min(1, value > 1 ? value / 100 : value));
-}
+// A deliberate refusal needs a new capture. A malformed response can use the repair attempt.
+export class NoAnswerError extends Error {}
 
 export function parseCodexAnswer(rawInput: string): QaAnswer {
   const raw = rawInput.trim();
-  const candidates = [raw, raw.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1] ?? ""];
-  for (const candidate of candidates) {
-    try {
-      const data = JSON.parse(candidate) as Record<string, unknown>;
-      const questionText = String(data.question_text ?? data.questionText ?? "").trim();
-      const label = String(data.option_label ?? "").trim() || String(data.option_number ?? data.answer_label ?? data.label ?? "").trim();
-      const text = String(data.answer_text ?? data.text ?? "").trim();
-      if (label || text) {
-        return { questionText, label, text, confidence: normalizeConfidence(data.confidence), raw };
-      }
-    } catch {
-      // Continue to the deliberately permissive text fallback.
-    }
+  const candidate = raw.match(/^```(?:json)?\s*([\s\S]*?)```$/i)?.[1] ?? raw;
+  let value: unknown;
+  try { value = JSON.parse(candidate); }
+  catch { throw new AnswerResolutionError("The model did not return valid JSON."); }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new AnswerResolutionError("The model did not return an answer object.");
   }
-
-  const firstLine = raw.split(/\r?\n/).find(Boolean) ?? "No answer returned";
-  const answerMatch = firstLine.match(/^\s*([A-ZА-Я]|\d+)\s*[).:—-]?\s*(.*)$/u);
-  return {
-    questionText: "",
-    label: answerMatch?.[1] ?? "",
-    text: answerMatch?.[2]?.trim() || firstLine.trim(),
-    confidence: null,
-    raw
-  };
+  const data = value as Record<string, unknown>;
+  const legacy = "answer_label" in data && !("option_label" in data || "option_number" in data);
+  const fields = legacy
+    ? ["question_text", "answer_label", "answer_text", "confidence", "reason"]
+    : ["question_text", "option_label", "option_number", "answer_text", "confidence"];
+  if (Object.keys(data).some((field) => !fields.includes(field))) {
+    throw new AnswerResolutionError("The model returned unexpected answer fields.");
+  }
+  const labelField = legacy ? data.answer_label : data.option_label;
+  const numberField = legacy ? "" : data.option_number;
+  const { question_text: question, answer_text: answer, confidence } = data;
+  if (typeof question !== "string" || typeof answer !== "string" ||
+      typeof labelField !== "string" || typeof numberField !== "string" ||
+      typeof confidence !== "number" || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+    throw new AnswerResolutionError("The model returned invalid answer fields.");
+  }
+  const label = labelField.trim();
+  const number = numberField.trim();
+  if ((label && number) || (label && !/^(?:[A-ZА-ЯЁ]|[1-9]\d{0,2})$/iu.test(label)) ||
+      (number && !/^[1-9]\d{0,2}$/u.test(number))) {
+    throw new AnswerResolutionError("The model returned an invalid option label or number.");
+  }
+  const text = answer.trim();
+  if (!text && !label && !number) throw new NoAnswerError("No clear answer. Capture one complete question and its options.");
+  if (!text) throw new AnswerResolutionError("The model returned an empty answer.");
+  return { questionText: question.trim(), label: label || number, text, confidence, raw };
 }

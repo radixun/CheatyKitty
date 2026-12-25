@@ -17,6 +17,7 @@ async function fakeExecutable(file) {
 
 try {
   const home = path.join(root, "home");
+  const systemRoot = path.join(root, "system");
   const applications = path.join(root, "Applications");
   const pathBin = path.join(root, "path-bin");
   const emptyApplications = path.join(root, "NoApplications");
@@ -24,13 +25,16 @@ try {
   const envCodex = await fakeExecutable(path.join(root, "env-bin", "codex"));
   const bundledCodex = await fakeExecutable(path.join(applications, "ChatGPT.app/Contents/Resources/codex"));
 
-  const fromPath = await resolveCodex("", { PATH: pathBin }, home, emptyApplications);
+  const fromPath = await resolveCodex("", { PATH: pathBin }, home, emptyApplications, systemRoot);
   if (fromPath.path !== pathCodex || fromPath.source !== "PATH") throw new Error("isolated PATH discovery failed");
-  const fromEnvironment = await resolveCodex("", { PATH: pathBin, CODEX_PATH: envCodex }, home, emptyApplications);
+  const fromEnvironment = await resolveCodex("", { PATH: pathBin, CODEX_PATH: envCodex }, home, emptyApplications, systemRoot);
   if (fromEnvironment.path !== envCodex || fromEnvironment.source !== "CODEX_PATH") throw new Error("isolated CODEX_PATH discovery failed");
-  const fromBundle = await resolveCodex("", { PATH: "" }, home, applications);
+  const fromBundle = await resolveCodex("", { PATH: "" }, home, applications, systemRoot);
   if (fromBundle.path !== bundledCodex || !fromBundle.source.includes("ChatGPT.app")) throw new Error("isolated ChatGPT bundle discovery failed");
-  await resolveCodex(path.join(root, "missing-saved-codex"), { PATH: pathBin }, home, applications)
+  const homebrew = await fakeExecutable(path.join(systemRoot, "opt/homebrew/bin/codex"));
+  const fromHomebrew = await resolveCodex("", { PATH: "" }, home, applications, systemRoot);
+  if (fromHomebrew.path !== homebrew) throw new Error("isolated Homebrew discovery failed");
+  await resolveCodex(path.join(root, "missing-saved-codex"), { PATH: pathBin }, home, applications, systemRoot)
     .then(() => { throw new Error("missing saved override silently fell back"); }, (error) => {
       if (!/clear the override/i.test(String(error))) throw error;
     });

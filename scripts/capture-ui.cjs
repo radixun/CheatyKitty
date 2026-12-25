@@ -33,7 +33,7 @@ app.whenReady().then(async () => {
     await window.webContents.executeJavaScript("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 600))))");
     const answerOnly = preview.startsWith("answer-only");
     const mainProgressIds = preview === "demo-capturing" ? ["questionProgress"] : ["busy", "demo-thinking"].includes(preview) ? ["questionProgress", "answerProgress"] : [];
-    const requiredIds = isSettings ? ["closeSettings", "modelId", "reasoningEffort", "fastMode", "refreshModels", "saveButton"] : answerOnly ? ["brandLabel", "settingsButton", "quitButton", "answerLabel", ...(["answer-only-busy", "answer-only-thinking"].includes(preview) ? ["answerProgress"] : []), "shortcutHint"] : ["brandLabel", "settingsButton", "quitButton", "questionLabel", "answerLabel", ...mainProgressIds, "shortcutHint"];
+    const requiredIds = isSettings ? ["closeSettings", "modelsTab", "connectionsTab", "captureTab", "providerId", "modelId", "reasoningEffort", "fastMode", "textOnly", "refreshModels", "modelList", "saveButton"] : answerOnly ? ["brandLabel", "settingsButton", "quitButton", "answerLabel", ...(["answer-only-busy", "answer-only-thinking"].includes(preview) ? ["answerProgress"] : []), "shortcutHint"] : ["brandLabel", "settingsButton", "quitButton", "questionLabel", "answerLabel", ...mainProgressIds, "shortcutHint"];
     const geometry = await window.webContents.executeJavaScript(`(() => {
       window.scrollTo(0, 0);
       const ids = ${JSON.stringify(requiredIds)};
@@ -57,11 +57,11 @@ app.whenReady().then(async () => {
     if (!isSettings && geometry.accessibility.quitButton.ariaLabel !== "Quit CheatyKitty") throw new Error(`Quit is missing its accessible name: ${JSON.stringify(geometry.accessibility.quitButton)}`);
     if (isSettings) {
       const settingsControls = await window.webContents.executeJavaScript(`(() => {
-        const fields = ["modelId", "reasoningEffort", "fastMode"].map((id) => { const element = document.getElementById(id); return { id, value: element.value, type: element.type, label: document.querySelector('label[for="' + id + '"]').textContent.trim() }; });
+        const fields = ["modelId", "reasoningEffort", "fastMode", "textOnly"].map((id) => { const element = document.getElementById(id); return { id, value: element.value, type: element.type, label: document.querySelector('label[for="' + id + '"]').textContent.trim() }; });
         const interval = document.getElementById('autoInterval');
         return { fields, interval: { value: interval.value, min: interval.min, max: interval.max, step: interval.step, disabled: interval.disabled, ariaDisabled: document.getElementById('autoIntervalField').getAttribute('aria-disabled'), readout: document.getElementById('autoIntervalValue').textContent.trim() } };
       })()`);
-      if (settingsControls.fields[0].value !== "gpt-5.6-luna" || settingsControls.fields[1].value !== "medium" || settingsControls.fields[2].type !== "checkbox" || settingsControls.fields.some((field) => !field.label)) {
+      if (settingsControls.fields[0].value !== "gpt-5.6-luna" || settingsControls.fields[1].value !== "medium" || settingsControls.fields[2].type !== "checkbox" || settingsControls.fields[3].type !== "checkbox" || settingsControls.fields.some((field) => !field.label)) {
         throw new Error(`Settings model selector accessibility contract is invalid: ${JSON.stringify(settingsControls)}`);
       }
       const interval = settingsControls.interval;
@@ -71,11 +71,20 @@ app.whenReady().then(async () => {
       geometry.scrolledControls = await window.webContents.executeJavaScript(`(() => {
         const content = document.querySelector('.settings-content');
         const viewport = content.getBoundingClientRect();
-        const controls = ["shortcutRecorder", "autoInterval", "overlayOpacity"].map((id) => {
+        document.getElementById("captureTab").click();
+        const controls = ["autoInterval", "overlayOpacity"].map((id) => {
           const element = document.getElementById(id); element.scrollIntoView({block:'center'});
           const rect = element.getBoundingClientRect();
           return {id, top:rect.top, bottom:rect.bottom, visible:rect.top >= viewport.top && rect.bottom <= viewport.bottom};
         });
+        document.querySelector('input[value="manual"]').click();
+        const recorder = document.getElementById("shortcutRecorder");
+        recorder.scrollIntoView({block:'center'});
+        const rect = recorder.getBoundingClientRect();
+        controls.push({ id: recorder.id, top: rect.top, bottom: rect.bottom, visible: rect.top >= viewport.top && rect.bottom <= viewport.bottom });
+        document.querySelector('input[value="auto"]').click();
+        document.getElementById("modelsTab").click();
+        document.getElementById("closeSettings").focus();
         content.scrollTop = 0;
         return controls;
       })()`);
@@ -138,6 +147,26 @@ app.whenReady().then(async () => {
     }));
     const unpainted = Object.entries(pixelEvidence).filter(([, evidence]) => evidence.lightPixels < 8);
     if (unpainted.length) throw new Error(`Required UI was not fully painted for ${preview}: ${JSON.stringify({ pixelEvidence, unpainted })}`);
+    if (isSettings) {
+      await window.webContents.executeJavaScript(`(() => {
+        const get = id => document.getElementById(id);
+        const key = value => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: value, bubbles: true, cancelable: true }));
+        get("modelSearch").focus();
+        get("modelSearch").value = "demo-chat";
+        get("modelSearch").dispatchEvent(new Event("input"));
+        if (get("modelList").children.length !== 2) throw Error("Provider search merged duplicate IDs.");
+        key("ArrowDown"); key("ArrowDown"); key("Enter");
+        if (get("providerId").value !== "local" || get("modelId").value !== "demo-chat" || !get("codexOptions").hidden) throw Error("Wrong local provider.");
+        key("ArrowUp"); key("Enter");
+        if (get("providerId").value !== "go" || !get("captureInputHelp").textContent.includes("screenshot")) throw Error("Wrong Go provider.");
+        get("textOnly").click();
+        if (!get("captureInputHelp").textContent.includes("only text")) throw Error("Missing text policy.");
+        get("addShortcut").click();
+        if (get("providerEditor").hidden || !get("baseUrl").readOnly || !get("providerKey").required) throw Error("Invalid Go preset.");
+        key("Escape");
+        if (!get("providerEditor").hidden || get("modelsPanel").hidden) throw Error("Cannot cancel provider setup.");
+      })()`);
+    }
     const output = path.resolve(`artifacts/cheatykitty-${preview}.png`);
     await mkdir(path.dirname(output), { recursive: true });
     await writeFile(output, png);

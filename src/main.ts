@@ -1,9 +1,13 @@
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, screen } from "electron";
-import type { ChildProcess } from "node:child_process";
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, screen } from "electron";
+import { pathToFileURL } from "node:url";
+import { ProviderStore } from "./provider-store";
+import { ProviderService, directImageAllowed, validateModel } from "./provider-service";
+import type { ProviderConnection, ProviderDraft } from "./provider-types";
+import { CaptureSession, sameDisplay, sameRequest, verifyCaptureProof } from "./capture-session";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { appendFile, writeFile } from "node:fs/promises";
-import { cancelCodex, inspectCodex, preflightCodex, runCodex, testCodex } from "./codex";
+import { inspectCodex, preflightCodex, runCodex, testCodex } from "./codex";
 import { loadSettingsWithFallback, sanitizeOpacity, saveSettings } from "./settings";
 import type { OverlayState, Settings } from "./types";
 import { PointerRegionTracker, shouldIgnoreMainMouseEvents, type HitRegions, type PointerRegion, type RegionRect } from "./click-through";
@@ -11,37 +15,51 @@ import { AutoCaptureScheduler } from "./auto-scheduler";
 import { shortcutLabel, stageShortcutRegistration, transactShortcutRegistration, validateHotkey } from "./hotkey";
 import { DEFAULT_SETTINGS } from "./settings";
 import { commitCurrentResult, isCompleteResult } from "./result-state";
-import { listCodexModels, type CatalogModel } from "./model-catalog";
+import { listCodexModels, shouldAttachImage, type CatalogModel } from "./model-catalog";
 import { modelLabel as selectedModelLabel } from "./model-options";
-import { runCaptureHelper, terminateCaptureHelper } from "./capture-process";
+import { runCaptureHelper } from "./capture-process";
 
 const UI_FEEDBACK_MS = 120;
 let overlay: BrowserWindow | null = null;
 let settingsWindow: BrowserWindow | null = null;
 let selectionWindow: BrowserWindow | null = null;
 let currentSettings: Settings;
-let knownModels: CatalogModel[] = [];
-let catalogExecutable = "";
-let busy = false;
-let cancelRequested = false;
+let providers: ProviderService;
+let activeProvider: ProviderConnection | undefined;
+let runInput: { id: number; image: boolean } | null = null;
+const catalogs = new Map<string, CatalogModel[]>();
+let overlayReady = false;
+let settingsController: AbortController | null = null;
+const pending = new Set<Promise<unknown>>();
+const smoke = process.env.CHEATYKITTY_SMOKE === "1";
+const proofDirectory = app.isPackaged && process.env.CHEATYKITTY_CAPTURE_PROOF_DIR;
+const passiveLaunch = smoke || !!proofDirectory;
+let lastState: OverlayState | null = null;
 let pointerRegion: PointerRegion = "none";
 let hitRegions: HitRegions | null = null;
 let pointerPollTimer: NodeJS.Timeout | null = null;
 const pointerTracker = new PointerRegionTracker();
 let shortcutRegistered = false;
 let registeredShortcut = "";
-let captureProcess: ChildProcess | null = null;
 let startupShortcutError = "";
-let activeRunId = 0;
+let saving = false;
+const missingConnection = "Check your provider and input in Settings. Select a model and save settings before capture.";
 let quitting = false;
 let lastAnswer: import("./types").QaAnswer | null = null;
 let shortcutRecordingSuspended = false;
-let runPhase: "capturing" | "thinking" | null = null;
 const autoScheduler = new AutoCaptureScheduler(
   { setInterval: (callback, milliseconds) => setInterval(callback, milliseconds), clearInterval: (handle) => clearInterval(handle as NodeJS.Timeout) },
   5_000,
-  () => { if (!busy && currentSettings.interactionMode === "auto") void runQaFlow(); }
+  () => { if (session.autoActive && currentSettings.interactionMode === "auto") startQaFlow(); }
 );
+const session = new CaptureSession(autoScheduler);
+
+function track<T>(promise: Promise<T>): Promise<T> {
+  pending.add(promise);
+  const remove = () => { pending.delete(promise); };
+  promise.then(remove, remove);
+  return promise;
+}
 
 const delay = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
@@ -76,12 +94,21 @@ function nativeHelperPath(file: string): string {
 }
 
 function sendState(state: OverlayState): void {
-  if (!overlay || overlay.isDestroyed()) return;
+  lastState = state;
+  if (!overlayReady || !overlay || overlay.isDestroyed()) return;
   overlay.webContents.send("overlay:state", state);
 }
 
 function runtimeState() {
-  return { mode: currentSettings.interactionMode, shortcut: shortcutLabel(registeredShortcut || currentSettings.manualShortcut), autoActive: autoScheduler.active, autoIntervalSeconds: currentSettings.autoIntervalSeconds, resultLayout: currentSettings.resultLayout } as const;
+  const provider = currentSettings.providerId === "codex" ? "Codex CLI" : activeProvider?.name || "Connection unavailable";
+  let inputMode = "Image possible";
+  if (currentSettings.textOnly || !shouldAttachImage(currentSettings.model, [])) inputMode = "OCR text";
+  else if (runInput && (session.current?.id === runInput.id || !session.current)) inputMode = runInput.image ? "Image + OCR" : "OCR text";
+  else if (activeProvider) {
+    const models = providers.cached(activeProvider.id);
+    if (models || activeProvider.images === "text") inputMode = directImageAllowed(activeProvider, currentSettings.model, models ?? []) ? "Image + OCR" : "OCR text";
+  }
+  return { provider, inputMode, settingsOpen: !!settingsWindow || !!settingsController, mode: currentSettings.interactionMode, shortcut: shortcutLabel(registeredShortcut || currentSettings.manualShortcut), autoActive: session.autoActive, autoIntervalSeconds: currentSettings.autoIntervalSeconds, resultLayout: currentSettings.resultLayout } as const;
 }
 
 function retainedAnswer() { return lastAnswer ? { retainedAnswer: lastAnswer } : {}; }
@@ -126,15 +153,43 @@ function restoreShortcutAfterRecording(): { ok: boolean; message: string } {
   return { ok: false, message: startupShortcutError };
 }
 
-function ensureCurrentRun(runId: number): void {
-  if (cancelRequested || runId !== activeRunId) throw new Error("Cancelled");
+function modelLabel(settings = currentSettings): string {
+  if (settings.providerId !== "codex") return settings.model || "Select a model";
+  return selectedModelLabel(settings.model, settings.reasoningEffort, settings.fastMode);
 }
 
-function modelLabel(model = currentSettings?.model ?? ""): string {
-  return selectedModelLabel(model, currentSettings?.reasoningEffort, currentSettings?.fastMode);
+function showReady(): void {
+  const detail = currentSettings.interactionMode === "auto"
+    ? session.autoActive ? `Auto capture is on. The interval is ${currentSettings.autoIntervalSeconds} seconds.`
+      : "Select Start Auto to capture this display."
+    : `Press ${shortcutLabel(registeredShortcut || currentSettings.manualShortcut)} to capture.`;
+  sendState({ kind: "ready", detail, model: modelLabel(), ...retainedAnswer(), ...runtimeState() });
 }
 
-function autoDetail(settings = currentSettings): string { return `Auto capture runs every ${settings.autoIntervalSeconds} seconds.`; }
+function updateStatus(): void {
+  if (currentSettings.providerId !== "codex" && !activeProvider) {
+    sendState({ kind: "error", shortcutError: true, message: missingConnection, model: modelLabel(), ...runtimeState() });
+  } else if (startupShortcutError && !session.current) {
+    sendState({ kind: "error", shortcutError: true, message: startupShortcutError, model: modelLabel(), ...retainedAnswer(), ...runtimeState() });
+  } else if (!lastState || lastState.kind === "ready" || (lastState.kind === "error" && lastState.shortcutError)) showReady();
+  else sendState({ ...lastState, ...runtimeState() });
+}
+
+function stopCapture(): void {
+  session.stopAuto();
+  cancelQaFlow();
+  updateStatus();
+}
+
+function canCapture(): boolean {
+  return !quitting && !saving && (currentSettings.providerId === "codex" || !!activeProvider) && !passiveLaunch && overlayReady && !!overlay && !overlay.isDestroyed()
+    && overlay.isVisible() && !overlay.webContents.isCrashed();
+}
+
+function startQaFlow(): void {
+  if (canCapture()) void track(runQaFlow());
+  else stopCapture();
+}
 
 function showOverlayInactive(): void {
   if (!overlay || overlay.isDestroyed()) return;
@@ -198,7 +253,9 @@ function acceptHitRegions(value: unknown): void {
   const settings = validRegion(candidate.settings, width, height);
   const quit = validRegion(candidate.quit, width, height);
   if (!drag || !settings || !quit) { resetPointerRegions(); return; }
-  hitRegions = { drag, settings, quit };
+  const auto = validRegion(candidate.auto, width, height);
+  const scroll = validRegion(candidate.scroll, width, height);
+  hitRegions = { drag, settings, quit, ...(auto && { auto }), ...(scroll && { scroll }) };
   pollPointerRegion();
 }
 
@@ -206,6 +263,8 @@ function configurePrivacyWindow(window: BrowserWindow): void {
   window.setAlwaysOnTop(true, "screen-saver");
   window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   window.setContentProtection(true);
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.webContents.on("will-navigate", (event) => event.preventDefault());
 }
 
 function createOverlay(): BrowserWindow {
@@ -234,19 +293,36 @@ function createOverlay(): BrowserWindow {
   });
   configurePrivacyWindow(window);
   window.loadFile(staticPath("index.html"));
-  window.webContents.on("render-process-gone", resetPointerRegions);
-  window.on("unresponsive", resetPointerRegions);
+  function lostOverlay(): void {
+    overlayReady = false;
+    resetPointerRegions();
+    stopCapture();
+  }
+  window.webContents.on("render-process-gone", () => { lostOverlay(); app.quit(); });
+  window.on("unresponsive", lostOverlay);
+  window.on("responsive", () => { overlayReady = true; updateStatus(); });
+  window.on("hide", stopCapture);
+  window.on("closed", () => {
+    lostOverlay();
+    overlay = null;
+    if (!quitting) app.quit();
+  });
   window.once("ready-to-show", () => {
+    overlayReady = true;
     applyOverlayOpacity();
     applyClickThrough();
     showOverlayInactive();
-    if (startupShortcutError) sendState({ kind: "error", message: startupShortcutError, model: modelLabel(), ...runtimeState() });
-    else sendState({ kind: "ready", detail: currentSettings.interactionMode === "auto" ? autoDetail() : `Press ${shortcutLabel(currentSettings.manualShortcut)} to capture.`, model: modelLabel(), ...runtimeState() });
-    const proofDirectory = process.env.CHEATYKITTY_CAPTURE_PROOF_DIR;
-    if (app.isPackaged && proofDirectory) void (async () => {
+    updateStatus();
+    if (smoke) {
+      const file = process.env.CHEATYKITTY_SMOKE_READY_FILE;
+      if (file) void track(writeFile(file, "ready", { flag: "wx", mode: 0o600 })).catch(() => app.exit(1));
+      setTimeout(() => app.quit(), 350);
+    }
+    if (proofDirectory) void (async () => {
       try {
         await delay(600);
-        const { image, display } = await captureDisplay();
+        const display = proofDisplay();
+        const { image } = await captureDisplay(display);
         await writeFile(path.join(proofDirectory, "packaged-filtered.png"), image.toPNG());
         await writeFile(path.join(proofDirectory, "packaged-filtered.geometry.json"), JSON.stringify({ overlay: window.getBounds(), display: { bounds: display.bounds, scaleFactor: display.scaleFactor, id: display.id }, helperPIDExcluded: process.pid }, null, 2));
         window.setContentProtection(false);
@@ -265,7 +341,9 @@ function openSettingsWindow(): void {
     settingsWindow.focus();
     return;
   }
-  autoScheduler.stop();
+  session.setSettingsOpen(true);
+  settingsController = new AbortController();
+  updateStatus();
   setPointerRegion("none");
   const workArea = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   const width = Math.min(520, Math.max(420, workArea.width - 20));
@@ -295,31 +373,49 @@ function openSettingsWindow(): void {
   configurePrivacyWindow(window);
   window.setOpacity(1);
   window.loadFile(staticPath("settings.html"));
-  window.webContents.on("render-process-gone", restoreShortcutAfterRecording);
-  window.on("unresponsive", restoreShortcutAfterRecording);
+  window.webContents.on("render-process-gone", () => { stopCapture(); window.close(); });
+  window.on("unresponsive", () => { stopCapture(); restoreShortcutAfterRecording(); });
   window.once("ready-to-show", () => { window.show(); window.focus(); });
+  window.on("close", event => {
+    if (saving && !quitting && !window.webContents.isCrashed()) event.preventDefault();
+  });
   window.on("closed", () => {
     restoreShortcutAfterRecording();
+    settingsController?.abort();
+    settingsController = null;
     settingsWindow = null;
     setPointerRegion("none");
     applyOverlayOpacity();
     applyClickThrough();
-    if (currentSettings.interactionMode === "auto" && !quitting) autoScheduler.start();
+    session.setSettingsOpen(false);
+    updateStatus();
   });
 }
 
-async function captureDisplay(): Promise<{ image: Electron.NativeImage; display: Electron.Display }> {
-  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+function proofDisplay(): Electron.Display {
+  const expected = process.env.CHEATYKITTY_EXPECTED_DISPLAY_ID;
+  const display = screen.getAllDisplays().find((item) => String(item.id) === expected);
+  if (!display) throw new Error("The test display is unavailable.");
+  return display;
+}
+
+function checkDisplay(display: Electron.Display): void {
+  if (display.id <= 0 || !screen.getAllDisplays().some((item) => sameDisplay(display, item))) {
+    throw new Error("The selected display changed. Select the display again.");
+  }
+}
+
+async function captureDisplay(display: Electron.Display, signal?: AbortSignal) {
+  checkDisplay(display);
   const executable = nativeHelperPath("sck-capture");
   const png = await runCaptureHelper(executable, [String(display.id), String(process.pid)], {
     timeoutMs: app.isPackaged && process.env.CHEATYKITTY_HOTKEY_PROOF_FILE && process.env.CHEATYKITTY_SCK_PROOF_TIMEOUT_MS
       ? Math.max(50, Math.min(20_000, Number(process.env.CHEATYKITTY_SCK_PROOF_TIMEOUT_MS) || 20_000)) : undefined,
-    isCancelled: () => cancelRequested,
-    onProcess: (child) => { captureProcess = child; }
+    signal
   });
   const image = nativeImage.createFromBuffer(png);
   if (image.isEmpty()) throw new Error("ScreenCaptureKit returned no image. Allow Screen Recording for CheatyKitty in System Settings → Privacy & Security, then restart CheatyKitty.");
-  return { image, display };
+  return { image, png };
 }
 
 function selectArea(image: Electron.NativeImage, display: Electron.Display): Promise<Electron.NativeImage> {
@@ -349,7 +445,7 @@ function selectArea(image: Electron.NativeImage, display: Electron.Display): Pro
       settled = true;
       ipcMain.removeHandler("selection:complete");
       ipcMain.removeHandler("selection:cancel");
-      if (rect && rect.width >= 10 && rect.height >= 10) {
+      if (rect && validRegion(rect, bounds.width, bounds.height) && rect.width >= 10 && rect.height >= 10) {
         const size = image.getSize();
         const scaleX = size.width / bounds.width;
         const scaleY = size.height / bounds.height;
@@ -360,54 +456,84 @@ function selectArea(image: Electron.NativeImage, display: Electron.Display): Pro
           height: Math.min(size.height, Math.round(rect.height * scaleY))
         }));
       } else {
+        session.cancel();
         reject(new Error("Area selection cancelled"));
       }
       if (!window.isDestroyed()) window.close();
       selectionWindow = null;
     };
-    ipcMain.handle("selection:complete", (_event, rect) => finish(rect));
-    ipcMain.handle("selection:cancel", () => finish());
+    ipcMain.handle("selection:complete", (event, rect) => { if (fromWindow(event, window, "selection.html")) finish(rect); });
+    ipcMain.handle("selection:cancel", (event) => { if (fromWindow(event, window, "selection.html")) finish(); });
+    window.webContents.on("render-process-gone", () => finish());
     window.on("closed", () => finish());
     window.webContents.once("did-finish-load", () => {
       window.webContents.send("selection:image", { dataUrl: image.toDataURL() });
       window.show();
     });
-    window.loadFile(staticPath("selection.html"));
+    void window.loadFile(staticPath("selection.html")).catch(() => finish());
   });
 }
 
 async function runQaFlow(): Promise<void> {
-  if (busy) return;
-  const runId = ++activeRunId;
-  busy = true;
-  cancelRequested = false;
+  const manual = currentSettings.interactionMode === "manual";
+  const forced = app.isPackaged && process.env.CHEATYKITTY_REQUIRE_CAPTURE_PROOF === "1";
+  // Snapshot at the trigger, before the first asynchronous check.
+  const source = manual ? screen.getDisplayNearestPoint(screen.getCursorScreenPoint()) : undefined;
+  const run = session.begin(currentSettings, source);
+  if (!run) return;
+  const { settings, controller: { signal }, id: runId } = run;
+  const model = modelLabel(settings);
+  let runPhase = "preflight";
+  let requestStarted = false;
   try {
-    const executable = await preflightCodex(currentSettings.codexPath);
-    if (catalogExecutable !== executable.path) {
-      try { knownModels = await listCodexModels(executable); catalogExecutable = executable.path; }
-      catch { knownModels = []; catalogExecutable = executable.path; } // Refresh in Settings retries discovery.
+    const display = forced ? proofDisplay() : run.display;
+    sendState({ kind: "capturing", model, ...retainedAnswer(), ...runtimeState() });
+    const direct = settings.providerId !== "codex";
+    const route = direct ? await providers.prepare(settings, signal) : undefined;
+    const executable = direct ? undefined : await preflightCodex(settings.codexPath, undefined, undefined, undefined, signal);
+    signal.throwIfAborted();
+    let imageAttached = route?.imageAttached ?? false;
+    if (executable && !settings.textOnly) {
+      const cacheKey = catalogKey(executable);
+      let models = catalogs.get(cacheKey);
+      if (!models) {
+        try {
+          models = await listCodexModels(executable, signal);
+          signal.throwIfAborted();
+          catalogs.set(cacheKey, models);
+        } catch {
+          signal.throwIfAborted();
+          models = [];
+        }
+      }
+      imageAttached = shouldAttachImage(settings.model, models);
     }
-    ensureCurrentRun(runId);
+    runInput = { id: runId, image: imageAttached };
     runPhase = "capturing";
     writeHotkeyProof("run-phase", { runId, phase: runPhase });
-    sendState({ kind: "capturing", model: modelLabel(), ...retainedAnswer(), ...runtimeState() });
     await delay(UI_FEEDBACK_MS);
-    ensureCurrentRun(runId);
-    let { image, display } = await captureDisplay();
-    ensureCurrentRun(runId);
-    if (currentSettings.captureMode === "area") {
-      image = await selectArea(image, display);
-    }
-    ensureCurrentRun(runId);
+    signal.throwIfAborted();
+    const { image, png } = await captureDisplay(display, signal);
+    signal.throwIfAborted();
+    checkDisplay(display);
+    const input = settings.captureMode === "area" ? (await selectArea(image, display)).toPNG() : png;
+    signal.throwIfAborted();
+    checkDisplay(display);
+    const captureSha256 = forced || (app.isPackaged && (process.env.CHEATYKITTY_HOTKEY_PROOF_FILE || process.env.CHEATYKITTY_EXPECTED_CAPTURE_SHA256 !== undefined))
+      ? verifyCaptureProof(input, display.id, process.env) : undefined;
     runPhase = "thinking";
     writeHotkeyProof("run-phase", { runId, phase: runPhase });
-    sendState({ kind: "thinking", model: modelLabel(), ...retainedAnswer(), ...runtimeState() });
-    const answer = await runCodex(image.toPNG(), executable, currentSettings.timeoutSeconds, currentSettings.model, currentSettings.reasoningEffort, {
-      fastMode: currentSettings.fastMode,
-      imageAttached: knownModels.find((entry) => entry.model === currentSettings.model)?.inputModalities.includes("image"),
+    sendState({ kind: "thinking", model, ...retainedAnswer(), ...runtimeState() });
+    const started = () => { requestStarted = true; };
+    const answer = route ? await providers.answer(route, input, settings, signal, nativeHelperPath("vision-ocr"), started)
+      : await runCodex(input, executable!, settings.timeoutSeconds, settings.model, settings.reasoningEffort, {
+      signal,
+      fastMode: settings.fastMode,
+      onRequestStart: started,
+      imageAttached,
       ocrExecutable: nativeHelperPath("vision-ocr"),
       onInvocation: (proof) => writeHotkeyProof("codex-invocation", {
-        runId,
+        runId, captureSha256, displayId: display.id,
         attempt: proof.attempt,
         model: proof.model,
         reasoningEffort: proof.reasoningEffort,
@@ -424,55 +550,107 @@ async function runQaFlow(): Promise<void> {
         hasImageFlag: proof.args.includes("--image")
       })
     });
-    ensureCurrentRun(runId);
-    if (!isCompleteResult(answer)) throw new Error("Codex returned an incomplete question or answer; the previous result was kept.");
-    lastAnswer = commitCurrentResult(lastAnswer, answer, runId, activeRunId, cancelRequested);
-    if (lastAnswer !== answer) throw new Error("A stale capture completed after a newer run; the previous result was kept.");
-    sendState({ kind: "answer", answer, model: modelLabel(), ...runtimeState() });
+    signal.throwIfAborted();
+    if (!isCompleteResult(answer)) throw new Error("The model did not return a complete question and answer.");
+    // The overlay only needs the checked fields, never the original CLI output.
+    answer.raw = "";
+    lastAnswer = commitCurrentResult(lastAnswer, answer, runId, session.current?.id ?? -1, signal.aborted);
+    if (lastAnswer !== answer) throw new Error("The capture is out of date.");
+    sendState({ kind: "answer", answer, model, ...runtimeState() });
     const resultDigest = boundedDigest(answer.text);
     const queryDigest = boundedDigest(answer.questionText);
     writeHotkeyProof("run-complete", { runId, outcome: "answer", label: answer.label, resultCharacters: resultDigest.characters, resultSha256: resultDigest.sha256, queryCharacters: queryDigest.characters, querySha256: queryDigest.sha256, confidence: answer.confidence });
   } catch (error) {
-    if (cancelRequested || runId !== activeRunId) sendState({ kind: "cancelled", model: modelLabel(), ...retainedAnswer(), ...runtimeState() });
-    else {
-      if (currentSettings.interactionMode === "auto") autoScheduler.stop();
-      const message = error instanceof Error ? error.message : String(error);
-      sendState({ kind: "error", message, model: modelLabel(), ...retainedAnswer(), ...runtimeState() });
+    const cancelled = signal.aborted;
+    if (cancelled) {
+      if (sameRequest(currentSettings, settings)) {
+        sendState({ kind: "cancelled", requestStarted, model, ...retainedAnswer(), ...runtimeState() });
+      }
+    } else {
+      if (!manual) session.stopAuto();
+      const message = error instanceof Error ? error.message : "The request failed.";
+      sendState({ kind: "error", message, model, ...retainedAnswer(), ...runtimeState() });
       const diagnostic = boundedDigest(message);
       writeHotkeyProof("run-error", { runId, phase: runPhase, errorClass: diagnosticClass(error), diagnosticCharacters: diagnostic.characters, diagnosticSha256: diagnostic.sha256 });
     }
-    writeHotkeyProof("run-complete", { runId, outcome: cancelRequested || runId !== activeRunId ? "cancelled" : "error" });
+    writeHotkeyProof("run-complete", { runId, outcome: cancelled ? "cancelled" : "error" });
   } finally {
-    busy = false;
-    runPhase = null;
-    cancelRequested = false;
+    session.finish(run);
   }
 }
 
 function cancelQaFlow(): void {
-  if (!busy) return;
-  activeRunId += 1;
-  cancelRequested = true;
-  if (captureProcess) terminateCaptureHelper(captureProcess);
-  cancelCodex();
+  if (!session.current) return;
+  session.cancel();
   if (selectionWindow && !selectionWindow.isDestroyed()) selectionWindow.close();
-  sendState({ kind: "cancelled", model: modelLabel(), ...retainedAnswer(), ...runtimeState() });
 }
 
 function shortcutAction(): void {
-  writeHotkeyProof("shortcut-fired", { accelerator: registeredShortcut || currentSettings.manualShortcut, busy });
-  if (busy) cancelQaFlow(); else void runQaFlow();
+  writeHotkeyProof("shortcut-fired", { accelerator: registeredShortcut || currentSettings.manualShortcut, busy: !!session.current });
+  if (session.current) cancelQaFlow();
+  else if (currentSettings.interactionMode === "manual") startQaFlow();
 }
 
-function configureInteractionMode(): void {
-  autoScheduler.stop();
-  autoScheduler.setIntervalMs(currentSettings.autoIntervalSeconds * 1000);
-  if (currentSettings.interactionMode === "auto" && !settingsWindow) autoScheduler.start();
+function catalogKey(executable: Awaited<ReturnType<typeof preflightCodex>>): string {
+  return JSON.stringify([executable.path, executable.identity]);
+}
+
+function fromWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent, window: BrowserWindow | null, file: string): boolean {
+  return !!window && !window.isDestroyed() && event.sender === window.webContents
+    && event.senderFrame === window.webContents.mainFrame && event.senderFrame?.url === pathToFileURL(staticPath(file)).href;
 }
 
 function registerIpc(): void {
-  ipcMain.handle("settings:get", () => currentSettings);
-  ipcMain.handle("settings:save", async (_event, settings: Settings) => {
+  function settingsHandler<Args extends unknown[], T>(channel: string, handler: (signal: AbortSignal, ...args: Args) => T) {
+    ipcMain.handle(channel, (event, ...args: Args) => {
+      if (!fromWindow(event, settingsWindow, "settings.html") || !settingsController || quitting) {
+        throw new Error("Open Settings to use this action.");
+      }
+      return track(Promise.resolve(handler(settingsController.signal, ...args)));
+    });
+  }
+  settingsHandler("settings:get", () => currentSettings);
+  settingsHandler("shortcut:status", () => currentSettings.interactionMode === "auto"
+    ? "The manual shortcut is off in Auto mode."
+    : startupShortcutError || (shortcutRegistered ? `${shortcutLabel(registeredShortcut)} is active.` : "Use Retry to register the shortcut."));
+  async function mutate<T>(action: () => Promise<T>) {
+    if (saving) throw new Error("Wait for the current save to finish.");
+    saving = true;
+    try { return await action(); }
+    finally { saving = false; }
+  }
+  settingsHandler("providers:list", () => providers.list());
+  settingsHandler("providers:models", async (signal, id: string) => {
+    const models = await providers.catalog(id, signal);
+    if (id === currentSettings.providerId && !session.current) {
+      runInput = null;
+      updateStatus();
+    }
+    return models;
+  });
+  settingsHandler("providers:test", (signal, id: string, model: string) => providers.test(id, model, signal));
+  settingsHandler("providers:save", (_signal, draft: ProviderDraft) => mutate(async () => {
+    const active = draft?.id === currentSettings.providerId;
+    if (active) stopCapture();
+    const saved = await providers.save(draft);
+    if (active) {
+      activeProvider = saved;
+      runInput = null;
+      lastAnswer = null;
+      showReady();
+    }
+    return saved;
+  }));
+  settingsHandler("providers:remove", (_signal, id: string) => mutate(async () => {
+    if (id === currentSettings.providerId) throw new Error("Select another model and save settings before removing this connection.");
+    await providers.remove(id);
+  }));
+  settingsHandler("settings:save", async (_signal, settings: Settings) => {
+    if (!settings || typeof settings.textOnly !== "boolean" || !["auto", "manual"].includes(settings.interactionMode)) throw new Error("Select a capture mode.");
+    return mutate(() => applySettings(settings));
+  });
+
+  async function applySettings(settings: Settings): Promise<Settings> {
     if (shortcutRecordingSuspended) {
       const restored = restoreShortcutAfterRecording();
       if (currentSettings.interactionMode === "manual" && !restored.ok) throw new Error(restored.message);
@@ -481,6 +659,12 @@ function registerIpc(): void {
     const validation = validateHotkey(settings.manualShortcut);
     if (!validation.ok) throw new Error(validation.message);
     const nextSettings = { ...settings, manualShortcut: validation.accelerator };
+    // Do not wait for the settings file write before cancelling the old route.
+    if (!sameRequest(nextSettings, currentSettings)) cancelQaFlow();
+    const connection = nextSettings.providerId === "codex" ? undefined
+      : (await providers.list()).find(item => item.id === nextSettings.providerId);
+    if (!connection && nextSettings.providerId !== "codex") throw new Error("Select a saved connection.");
+    nextSettings.model = validateModel(nextSettings.model, connection?.kind);
     const transaction = await transactShortcutRegistration(globalShortcut, {
       mode: currentSettings.interactionMode,
       accelerator: registeredShortcut || currentSettings.manualShortcut,
@@ -491,26 +675,33 @@ function registerIpc(): void {
         shortcutRegistered = false;
         registeredShortcut = currentSettings.manualShortcut;
         startupShortcutError = transaction.rollback.message;
-        sendState({ kind: "error", message: transaction.rollback.message, model: modelLabel(), ...retainedAnswer(), ...runtimeState() });
+        sendState({ kind: "error", shortcutError: true, message: transaction.rollback.message, model: modelLabel(), ...retainedAnswer(), ...runtimeState() });
         throw new Error(`${transaction.error instanceof Error ? transaction.error.message : String(transaction.error)} ${transaction.rollback.message}`);
       }
       throw transaction.error;
     }
     const saved: Settings = transaction.saved;
-    const modeChanged = saved.interactionMode !== currentSettings.interactionMode;
+    const changed = !sameRequest(saved, currentSettings);
     shortcutRegistered = saved.interactionMode === "manual";
     registeredShortcut = shortcutRegistered ? saved.manualShortcut : "";
     currentSettings = saved;
-    if (modeChanged && busy) cancelQaFlow();
-    configureInteractionMode();
+    activeProvider = connection;
+    startupShortcutError = "";
+    if (changed) {
+      runInput = null;
+      session.stopAuto();
+      cancelQaFlow();
+      lastAnswer = null;
+    }
+    autoScheduler.setIntervalMs(saved.autoIntervalSeconds * 1000);
     applyOverlayOpacity();
-    if (!busy) sendState({ kind: "ready", detail: saved.interactionMode === "auto" ? autoDetail(saved) : `Press ${shortcutLabel(saved.manualShortcut)} to capture.`, model: modelLabel(), ...retainedAnswer(), ...runtimeState() });
-    else sendState({ kind: runPhase || "thinking", model: modelLabel(), ...retainedAnswer(), ...runtimeState() });
-    return currentSettings;
-  });
-  ipcMain.handle("shortcut:validate", (_event, shortcut: string) => validateHotkey(shortcut));
-  ipcMain.handle("shortcut:recording-start", () => suspendShortcutForRecording());
-  ipcMain.handle("shortcut:recording-check", (_event, shortcut: string) => {
+    if (changed) showReady();
+    else updateStatus();
+    return saved;
+  }
+  settingsHandler("shortcut:validate", (_event, shortcut: string) => validateHotkey(shortcut));
+  settingsHandler("shortcut:recording-start", () => suspendShortcutForRecording());
+  settingsHandler("shortcut:recording-check", (_event, shortcut: string) => {
     let result: ReturnType<typeof validateHotkey> = { ok: false, message: "Shortcut validation failed." };
     try {
       if (!shortcutRecordingSuspended) result = { ok: false, message: "Recording session ended. Start recording again." };
@@ -530,8 +721,8 @@ function registerIpc(): void {
     }
     return result;
   });
-  ipcMain.handle("shortcut:recording-stop", () => restoreShortcutAfterRecording());
-  ipcMain.handle("shortcut:retry", () => {
+  settingsHandler("shortcut:recording-stop", () => restoreShortcutAfterRecording());
+  settingsHandler("shortcut:retry", () => {
     if (currentSettings.interactionMode !== "manual") return { ok: false, message: "Switch to Manual mode before registering a shortcut." };
     if (shortcutRegistered && registeredShortcut === currentSettings.manualShortcut) return { ok: true, message: `${shortcutLabel(registeredShortcut)} is already active.` };
     const staged = stageShortcutRegistration(globalShortcut, { mode: "manual", accelerator: registeredShortcut || currentSettings.manualShortcut, registered: shortcutRegistered }, { mode: "manual", accelerator: currentSettings.manualShortcut }, shortcutAction);
@@ -539,37 +730,56 @@ function registerIpc(): void {
     shortcutRegistered = true;
     registeredShortcut = currentSettings.manualShortcut;
     startupShortcutError = "";
+    updateStatus();
     return { ok: true, message: `${shortcutLabel(registeredShortcut)} is active.` };
   });
-  ipcMain.handle("settings:preview-opacity", (_event, opacity: number) => applyOverlayOpacity(opacity));
-  ipcMain.on("settings:open", openSettingsWindow);
-  ipcMain.on("settings:close", () => { restoreShortcutAfterRecording(); settingsWindow?.close(); });
-  ipcMain.on("app:quit", () => app.quit());
-  ipcMain.handle("codex:choose", async () => {
+  settingsHandler("settings:preview-opacity", (_event, opacity: number) => applyOverlayOpacity(opacity));
+  ipcMain.on("settings:open", (event) => {
+    if (fromWindow(event, overlay, "index.html")) openSettingsWindow();
+  });
+  ipcMain.on("auto:active", (event, active) => {
+    if (!fromWindow(event, overlay, "index.html") || currentSettings.interactionMode !== "auto") return;
+    if (active === false) stopCapture();
+    if (active === true && !session.autoActive && !session.current && !settingsWindow && canCapture() && overlay) {
+      session.startAuto(screen.getDisplayMatching(overlay.getBounds()));
+      showReady();
+    }
+  });
+  ipcMain.on("settings:close", (event) => { if (fromWindow(event, settingsWindow, "settings.html")) settingsWindow?.close(); });
+  ipcMain.on("app:quit", (event) => { if (fromWindow(event, overlay, "index.html")) app.quit(); });
+  settingsHandler("codex:choose", async () => {
     const result = await dialog.showOpenDialog(settingsWindow ?? overlay!, { title: "Choose local Codex executable", properties: ["openFile"] });
     return result.canceled ? null : result.filePaths[0];
   });
-  ipcMain.handle("codex:inspect", (_event, customPath: string) => inspectCodex(customPath));
-  ipcMain.handle("codex:models", async (_event, customPath: string) => {
-    const executable = await preflightCodex(customPath);
-    const models = await listCodexModels(executable);
-    knownModels = models; catalogExecutable = executable.path;
+  settingsHandler("codex:inspect", (signal, customPath: string) => inspectCodex(customPath, signal));
+  settingsHandler("codex:models", async (signal, customPath: string) => {
+    const executable = await preflightCodex(customPath, undefined, undefined, undefined, signal);
+    const models = await listCodexModels(executable, signal);
+    signal.throwIfAborted();
+    catalogs.set(catalogKey(executable), models);
     return models;
   });
-  ipcMain.handle("codex:test", async (_event, customPath: string, model: Settings["model"], reasoningEffort: Settings["reasoningEffort"], fastMode: boolean) => {
-    const diagnostic = await inspectCodex(customPath);
+  settingsHandler("codex:test", async (signal, customPath: string, model: Settings["model"], reasoningEffort: Settings["reasoningEffort"], fastMode: boolean) => {
+    const diagnostic = await inspectCodex(customPath, signal);
+    signal.throwIfAborted();
     if (diagnostic.status !== "ready") return {
       connectionStatus: diagnostic.status === "wrong-binary" ? "wrong-binary" : "error",
       modelStatus: "Not tested",
       message: diagnostic.message
     };
-    return testCodex(diagnostic.resolvedPath, model, reasoningEffort, fastMode === true);
+    return testCodex(diagnostic.resolvedPath, model, reasoningEffort, fastMode === true, signal);
   });
-  ipcMain.on("codex:cancel", cancelQaFlow);
-  ipcMain.on("overlay:hit-regions", (_event, regions: unknown) => acceptHitRegions(regions));
-  ipcMain.on("overlay:clear-hit-regions", resetPointerRegions);
-  ipcMain.handle("overlay:content-height", (_event, requestedHeight: number) => {
-    if (!overlay || overlay.isDestroyed() || !Number.isFinite(requestedHeight)) return;
+  ipcMain.on("codex:cancel", (event) => { if (fromWindow(event, overlay, "index.html")) stopCapture(); });
+  ipcMain.on("overlay:hit-regions", (event, regions: unknown) => {
+    if (fromWindow(event, overlay, "index.html")) acceptHitRegions(regions);
+  });
+  ipcMain.on("overlay:clear-hit-regions", (event) => {
+    if (!fromWindow(event, overlay, "index.html")) return;
+    resetPointerRegions();
+    if (session.autoActive || session.current) stopCapture();
+  });
+  ipcMain.handle("overlay:content-height", (event, requestedHeight: number) => {
+    if (!overlay || !fromWindow(event, overlay, "index.html") || !Number.isFinite(requestedHeight)) return;
     const workArea = screen.getDisplayMatching(overlay.getBounds()).workArea;
     const height = Math.max(240, Math.min(Math.ceil(requestedHeight), workArea.height - 20));
     const bounds = overlay.getBounds();
@@ -586,6 +796,10 @@ app.whenReady().then(async () => {
   const legacyUserData = path.join(app.getPath("appData"), "PeekaTest");
   const loaded = await loadSettingsWithFallback(userData, legacyUserData);
   currentSettings = loaded.settings;
+  providers = new ProviderService(new ProviderStore(userData, safeStorage));
+  if (currentSettings.providerId !== "codex") {
+    activeProvider = (await providers.list().catch(() => [])).find(item => item.id === currentSettings.providerId);
+  }
   if (loaded.migrated) await saveSettings(userData, currentSettings).catch(() => undefined);
   const validation = validateHotkey(currentSettings.manualShortcut);
   if (!validation.ok) currentSettings.manualShortcut = "CommandOrControl+Shift+Space";
@@ -594,7 +808,7 @@ app.whenReady().then(async () => {
   overlay = createOverlay();
   pointerPollTimer = setInterval(pollPointerRegion, 40);
   pointerPollTimer.unref();
-  if (currentSettings.interactionMode === "manual") {
+  if (!passiveLaunch && (currentSettings.providerId === "codex" || activeProvider) && currentSettings.interactionMode === "manual") {
     shortcutRegistered = globalShortcut.register(currentSettings.manualShortcut, shortcutAction);
     if (shortcutRegistered) registeredShortcut = currentSettings.manualShortcut;
     else if (currentSettings.manualShortcut !== DEFAULT_SETTINGS.manualShortcut && globalShortcut.register(DEFAULT_SETTINGS.manualShortcut, shortcutAction)) {
@@ -607,20 +821,32 @@ app.whenReady().then(async () => {
   if (app.isPackaged && process.env.CHEATYKITTY_HOTKEY_PROOF_TRIGGER === "1" && shortcutRegistered) {
     setTimeout(() => shortcutAction(), 800).unref();
   }
-  configureInteractionMode();
-  if (process.env.CHEATYKITTY_SMOKE === "1") setTimeout(() => app.quit(), 1200).unref();
+  autoScheduler.setIntervalMs(currentSettings.autoIntervalSeconds * 1000);
+  powerMonitor.on("lock-screen", stopCapture);
+  powerMonitor.on("suspend", stopCapture);
+  screen.on("display-removed", (_event, display) => {
+    if (session.displayId === display.id) stopCapture();
+  });
+  screen.on("display-metrics-changed", (_event, display, metrics) => {
+    if (session.displayId === display.id && metrics.some((key) => key !== "workArea")) stopCapture();
+  });
+});
+
+app.on("before-quit", (event) => {
+  if (quitting && !pending.size) return;
+  quitting = true;
+  session.stopAuto();
+  cancelQaFlow();
+  settingsController?.abort();
+  if (pending.size) {
+    event.preventDefault();
+    void Promise.allSettled([...pending]).then(() => app.quit());
+  }
 });
 
 app.on("will-quit", () => {
-  quitting = true;
-  autoScheduler.stop();
   if (pointerPollTimer) clearInterval(pointerPollTimer);
   pointerPollTimer = null;
   resetPointerRegions();
-  cancelRequested = true;
-  if (captureProcess) terminateCaptureHelper(captureProcess);
-  cancelCodex();
   globalShortcut.unregisterAll();
 });
-
-app.on("window-all-closed", () => { /* background shortcut remains active */ });

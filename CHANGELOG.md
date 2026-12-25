@@ -4,6 +4,19 @@ CheatyKitty follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Add direct connections for OpenCode Go, Chat Completions, Responses, Anthropic Messages and Google Gemini.
+- Search models across accounts. Show the provider and input type on the panel. Keep direct API keys encrypted on this Mac.
+- Separate model selection, connections and capture controls. Explain a failed request above the previous answer.
+
+## [1.0.1] - Unreleased
+
+- Keep the display and model fixed for each request. Stop all local steps on cancellation.
+- Add Start Auto and Pause Auto. Wait for a new start after an error, a screen lock or a display change.
+- Add Send only OCR text. Keep images out of Spark requests and text requests.
+- Check the response fields and model metadata. Preserve symbols, decimal values and option labels. Show a warning for conflicts with OCR.
+- Keep the error visible with the previous result. Let users scroll through long answers.
+- Use separate test profiles, synthetic failure cases and checks for the exact capture and package contents.
+
 - Clip animated progress to its own column while a previous answer remains visible.
 - Render overlay opacity on a transparent surface, avoiding native window-opacity artifacts.
 - Load model and reasoning suggestions from Codex CLI; allow manual IDs and new effort levels.

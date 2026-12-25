@@ -13,8 +13,7 @@ const allowedBinaryFiles = new Set([
   "docs/media/settings.png",
   "docs/media/synthetic-demo.gif"
 ]);
-const forbiddenNames = new Set([".DS_Store", "Thumbs.db", "settings.json"]);
-const findings = [];
+const forbiddenNames = new Set([".DS_Store", "Thumbs.db", "settings.json", "providers.json"]);
 
 const patterns = [
   ["personal path or memory-system reference", new RegExp(`${["leonid", "kuznetsov"].join("")}|codex[_-]second[_-]brain|/Users/${"leo" + "nid"}(?:/|\\b)`, "giu")],
@@ -37,16 +36,22 @@ export async function filesBelow(directory, prefix = "") {
   return output;
 }
 
-function scan(label, text, sourcePath = label) {
+export function scan(label, text, sourcePath = label) {
+  const findings = [];
   for (const [description, pattern] of patterns) {
     if (sourcePath === "package-lock.json" && description === "non-fixture email") continue;
     pattern.lastIndex = 0;
     const match = pattern.exec(text);
-    if (match) findings.push(`${label}: ${description} near ${JSON.stringify(match[0].slice(0, 80))}`);
+    if (match) {
+      const line = text.slice(0, match.index).split("\n").length;
+      findings.push(`${label}:${line}: ${description}`);
+    }
   }
+  return findings;
 }
 
 async function main() {
+  const findings = [];
   const files = await filesBelow(root);
   for (const relative of files) {
     const basename = path.basename(relative);
@@ -61,7 +66,7 @@ async function main() {
     }
     if (/\.(?:png|jpe?g|gif|webp|icns)$/iu.test(relative) && !allowedBinaryFiles.has(relative)) findings.push(`${relative}: unapproved image; only reviewed synthetic/brand assets may be committed`);
     const bytes = await readFile(path.join(root, relative));
-    if (bytes.length <= 5 * 1024 * 1024 && !bytes.includes(0)) scan(relative, bytes.toString("utf8"));
+    if (bytes.length <= 5 * 1024 * 1024 && !bytes.includes(0)) findings.push(...scan(relative, bytes.toString("utf8")));
   }
 
   try {
@@ -69,17 +74,20 @@ async function main() {
       run("git", ["rev-list", "--all"], { cwd: root, encoding: "utf8" }),
       run("git", ["log", "--all", "--format=%H%n%an%n%ae%n%B"], { cwd: root, encoding: "utf8", maxBuffer: 10 * 1024 * 1024 })
     ]);
-    scan("git history metadata", metadata);
+    findings.push(...scan("git history metadata", metadata));
     for (const commit of commitList.trim().split("\n").filter(Boolean)) {
       const { stdout: tree } = await run("git", ["ls-tree", "-r", "--name-only", commit], { cwd: root, encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
       for (const relative of tree.trim().split("\n").filter(Boolean)) {
         const { stdout: bytes } = await run("git", ["show", `${commit}:${relative}`], { cwd: root, encoding: "buffer", maxBuffer: 6 * 1024 * 1024 });
-        if (bytes.length <= 5 * 1024 * 1024 && !bytes.includes(0)) scan(`git history ${commit.slice(0, 12)}:${relative}`, bytes.toString("utf8"), relative);
+        if (bytes.length <= 5 * 1024 * 1024 && !bytes.includes(0)) findings.push(...scan(`git history ${commit.slice(0, 12)}:${relative}`, bytes.toString("utf8"), relative));
       }
     }
   } catch (error) {
     const diagnostic = `${String(error)} ${error && typeof error === "object" && "stderr" in error ? String(error.stderr) : ""}`;
-    if (!/does not have any commits|bad default revision|unknown revision|not a git repository/i.test(diagnostic)) throw error;
+    if (!/does not have any commits|bad default revision|unknown revision|not a git repository/i.test(diagnostic)) {
+      // The error from Git can contain partial file contents.
+      throw new Error("Could not check the available Git history.");
+    }
   }
 
   if (findings.length) throw new Error(`Repository hygiene check found ${findings.length} issue(s):\n- ${findings.join("\n- ")}`);

@@ -19,6 +19,8 @@
 /signing/
 
 # Local configuration and credentials
+providers.json
+settings.json
 .env
 .env.*
 !.env.example

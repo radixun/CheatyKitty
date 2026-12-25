@@ -5,7 +5,7 @@
 <h1 align="center">CheatyKitty</h1>
 
 <p align="center">
-  <strong>A lightweight, unobtrusive on-screen bridge to Codex CLI.</strong>
+  <strong>A macOS overlay for Codex CLI, OpenCode Go and other model providers.</strong>
   <br />
   Read visible test questions, ask your selected model, and see a concise suggested answer without switching apps.
 </p>
@@ -32,16 +32,16 @@
 > CheatyKitty is a discreet overlay, not a guarantee of invisibility. Use it only where assistance is permitted; it does not evade third-party capture or proctoring.
 
 > [!IMPORTANT]
-> Version 1.0.0 is the first source release. It ships source code only; application builds are unsigned and not notarized. No official binary installer is included.
+> Version 1.0.1 is in development. The first public source release is 1.0.0. Local builds are unsigned and have no notarization. This repository has no official installer.
 
 ## What it does
 
 CheatyKitty helps find answers to test questions already visible on your screen:
 
-1. **Trigger** — Start a run with a global shortcut, or let Auto mode run every 3–15 seconds.
+1. **Trigger** — Press the global shortcut or select **Start Auto** on the panel.
 2. **Capture** — Capture the visible test question from the screen.
 3. **Recognize** — Read the question and visible choices with image understanding and local Apple Vision OCR where needed.
-4. **Select** — Ask the exact chosen Codex model, at your chosen reasoning effort, for the best visible answer.
+4. **Select** — Send the question to the selected provider and model.
 5. **Present** — Show the recognized question and concise selection, such as `B — 4`, without switching apps.
 
 Auto mode can repeat this answer flow hands-free after the previous run finishes. CheatyKitty suggests an answer; it **does not click, fill, or submit controls in other apps**.
@@ -56,40 +56,40 @@ Auto mode can repeat this answer flow hands-free after the previous run finishes
 
 The compact overlay supports a two-column **Question + Answer** view and a full-width **Answer only** view. It can stay above normal windows and across Spaces while remaining click-through outside the brand drag area and the Settings/Quit controls.
 
-### Configuration without credential handling
+### Settings
 
-#### Everything important is explicit
-
-- Codex discovery, version, authentication, and exact-model diagnostics
-- Models and reasoning suggestions loaded from Codex CLI, with free entry of any ID or effort
-- Independent FAST toggle, with no silent model fallback
-- Manual shortcut or non-overlapping Auto capture
-- 3–15 second Auto interval
-- Question + Answer or Answer-only layout
-- 25–100% main-overlay opacity
-
-CheatyKitty has no API-key field and never copies ChatGPT or Codex credentials into its settings.
+- **Models** lists the models from your connections. Search by model or provider. Select a row or type an ID.
+- **Connections** lets you add and test API connections and inspect Codex CLI.
+- **Capture** controls the shortcut, interval, capture area, layout and panel opacity.
 
 <p align="center">
-  <img src="docs/media/settings.png" alt="CheatyKitty Settings with synthetic Codex status, model, Auto mode, and interval controls" />
+  <img src="docs/media/settings.png" alt="The Models tab with a sample Codex CLI connection" />
 </p>
 
 ## Modes and models
 
 ### Manual and Auto
 
-- **Manual** — Press the configured global shortcut for an on-demand question or to cancel an active run.
-- **Auto** — Repeat the answer flow every 3–15 seconds. Runs stay single-flight, skip busy ticks, and pause safely on error.
+- **Manual** — Press the global shortcut. The app uses the display under the pointer at that time. For a smaller capture, select **Select area** in Settings. Press the shortcut again to cancel.
+- **Auto** — Save Auto mode and close Settings. Move the panel to the correct display and select **Start Auto**. The app keeps that display for the session. It waits 3–15 seconds before the first capture and after each result. Select **Pause Auto** to stop. To change the display, pause, move the panel and start again.
 
-Manual and Auto are mutually exclusive.
+Only one mode can run at a time. Auto starts paused each time you open the app. Settings temporarily pauses an active session. An error, screen lock, sleep, loss of the display or a change to the model or input requires a new start. Changing the model or input clears the previous result. If you cancel after a request starts, the service may already have the request.
 
-### Model, reasoning, and FAST
+**Check answer** means the app could not confirm the choice against local text. Check the original question. With text input, the app rejects a conflicting choice after one repair attempt. Scroll the results to see a long answer. For keyboard access, focus the results and use the arrow keys or End.
 
-Settings reads the available models and reasoning levels from `codex app-server` using [`model/list`](https://developers.openai.com/codex/app-server#list-models-modellist). Click **Refresh models** to update the suggestions. New models require no CheatyKitty release: both fields also accept manual entry when a model is missing from the catalog or discovery is unavailable.
+### Select a model
 
-**FAST** is independent of reasoning effort. It requests `service_tier="fast"` through Codex CLI; availability and usage costs depend on the model and account. See [Codex configuration](https://developers.openai.com/codex/config-reference). **Test connection + model** validates the chosen combination. An unsupported model, effort, or tier produces an error; the app does not switch to a different model.
+Open **Settings → Models**. Select **Refresh** to update the catalogs. You can connect several accounts for the same service. Each connection has its own name and last selected model. For a service without a catalog, select its name and type the exact model ID.
 
-The existing default remains `gpt-5.6-luna`, `medium`, FAST off. Models advertised as text-only use local Apple Vision OCR without attaching an image. Models with image support use the screenshot plus optional OCR context. Spark retains its text-only route even with an older or unavailable catalog.
+Select **Test model** to send a short text request. This test can use your allowance. An `OK` reply confirms text access at the time of the test. Image input needs a separate check. Select **Save settings** to apply your choice. The app does not switch to a different provider if a request fails. An API can resolve a model alias to a different version.
+
+**Codex CLI** uses [model/list](https://developers.openai.com/codex/app-server#list-models-modellist) for suggestions. Its defaults are `gpt-5.6-luna`, `medium` and FAST off. You can enter a reasoning level. **FAST** requests `service_tier="fast"`. Availability and cost depend on the account and model. The CLI test checks the reported model and effort. It cannot confirm the applied service tier. These controls apply only to Codex CLI.
+
+### Control image input
+
+Select **Send only OCR text** and save settings to keep screenshots on this Mac for all connections. The provider receives the recognized text. If local OCR fails in this mode, the app stops before it sends the question. Spark and known text models always use text.
+
+With this setting off, image models can receive the screenshot and OCR text. For an unknown model, Codex CLI can receive an image. Direct API connections use only OCR text unless you select **Allow for unknown models**. Select **OCR text only** in the connection to prohibit images for that provider. Check the display for private data before capture. The app removes the temporary PNG before a text request and removes its work folder when the request ends. A question can use a second request if the first answer fails validation.
 
 ## Quick start
 
@@ -99,7 +99,7 @@ The existing default remains `gpt-5.6-luna`, `medium`, FAST off. Models advertis
 - macOS 14 Sonoma or newer
 - Node.js 22.12 or newer and npm
 - Xcode Command Line Tools for the native macOS helpers
-- Codex CLI authenticated through ChatGPT
+- A configured API connection or Codex CLI with ChatGPT sign-in
 - Screen Recording permission for CheatyKitty
 
 Intel Macs and Windows/Linux are not supported.
@@ -133,7 +133,7 @@ The source release includes no prebuilt DMG. To create an unsigned Apple Silicon
 npm run dist:mac
 ```
 
-The installer is written to `release/CheatyKitty-1.0.0-arm64.dmg`. Generated installers belong outside source history.
+The installer is written to `release/CheatyKitty-1.0.1-arm64.dmg`. Generated installers belong outside source history.
 
 ### Install an internal unsigned build
 
@@ -148,17 +148,42 @@ The current build is unsigned and not notarized. Do not treat it as publisher-ve
 
 ## Configuration
 
+### Connect OpenCode Go
+
+1. Get a personal API key for a workspace with an active [OpenCode Go subscription](https://opencode.ai/docs/console/go/).
+2. Select **Settings → Connections → Add provider → OpenCode Go**. Enter the key and select **Save connection**.
+3. On **Models**, choose a model, check the input type and select **Test model**.
+4. Select **Save settings**. Check the provider and input type on the panel.
+
+The app uses the [Go catalog](https://opencode.ai/docs/console/api/models/) and the Go Chat Completions endpoint directly. You do not need OpenCode CLI. Go is designed for coding agents. Access from this app depends on the workspace and the service rules. A model in the public catalog does not prove access.
+
+### Connect another API
+
+Select **Add provider**. Choose the API format. Enter a unique name, a trusted API base URL with its version, the authentication method and the API key if required. Use HTTPS. HTTP is available only on the local computer. Omit the final request path, query parameters and credentials from the URL.
+
+| Format | Example base URL | Path for answers |
+| --- | --- | --- |
+| OpenAI Chat Completions or compatible | `https://api.openai.com/v1` | `/chat/completions` |
+| OpenAI Responses | `https://api.openai.com/v1` | `/responses` |
+| Anthropic Messages | `https://api.anthropic.com/v1` | `/messages` |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | `/models/{id}:generateContent` |
+| Local Chat Completions server | `http://127.0.0.1:8000/v1` | `/chat/completions` |
+
+Authentication options include Bearer, `x-api-key`, `x-goog-api-key`, `api-key` and no authentication. Other protocols or sign-in methods need a compatible gateway. Each server must return a complete text answer. The model must follow the requested JSON format.
+
+**Save connection** stores the connection immediately. Editing the active connection pauses Auto and changes the destination for the saved model. To try a new destination first, create a separate connection. To remove an active connection, select and save a different provider first.
+
 ### Connect Codex
 
 1. Install Codex CLI, or an application bundle that includes it.
 2. Run `codex login` in Terminal and finish ChatGPT sign-in.
-3. Open CheatyKitty Settings and choose **Auto-detect / Refresh**.
+3. Open **Settings → Connections → Codex CLI settings and diagnostics**. Select **Auto-detect**.
 4. If discovery cannot find Codex, choose the executable explicitly or configure `CODEX_PATH`.
-5. Select a model and run **Test connection + model**.
+5. On **Models**, select Codex CLI and a model. Select **Test model**, then **Save settings**.
 
 Discovery checks a saved executable override, `CODEX_PATH`, `PATH`, common package-manager locations, and bundled Codex locations in installed Codex/ChatGPT apps. A wrong or missing saved override fails clearly.
 
-Authentication remains owned by Codex CLI/ChatGPT; CheatyKitty does not ask for an API key.
+Codex CLI manages ChatGPT sign-in. Direct API connections store encrypted keys separately. See [Security boundaries](SECURITY.md#security-boundaries).
 
 ## Project structure
 

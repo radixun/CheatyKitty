@@ -25,10 +25,10 @@ test("real renderer installs capture-phase suppression and explicit main recordi
 
 test("main owns exception-safe shortcut restoration for validation and settings failure paths", async () => {
   const source = await readFile(new URL("../src/main.ts", import.meta.url), "utf8");
-  const check = source.slice(source.indexOf('ipcMain.handle("shortcut:recording-check"'), source.indexOf('ipcMain.handle("shortcut:recording-stop"'));
+  const check = source.slice(source.indexOf('settingsHandler("shortcut:recording-check"'), source.indexOf('settingsHandler("shortcut:recording-stop"'));
   assert.match(check, /finally \{/);
   assert.match(check, /restoreShortcutAfterRecording\(\)/);
-  assert.match(source, /render-process-gone", restoreShortcutAfterRecording/);
+  assert.match(source, /render-process-gone", \(\) => \{ stopCapture\(\); window\.close\(\);/);
   assert.match(source, /window\.on\("closed", \(\) => \{\s*restoreShortcutAfterRecording\(\)/);
   assert.match(source, /CHEATYKITTY_HOTKEY_PROOF_TRIGGER[\s\S]*shortcutRegistered[\s\S]*shortcutAction\(\)/);
   assert.match(source, /transactShortcutRegistration[\s\S]*if \(!transaction\.rollback\.ok\)[\s\S]*shortcutRegistered = false/);
